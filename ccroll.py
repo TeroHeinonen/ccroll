@@ -44,6 +44,7 @@ import argparse
 import contextlib
 import copy
 import fcntl
+import hashlib
 import heapq
 import itertools
 import json
@@ -140,6 +141,8 @@ MAX_MSG_BYTES = 1 << 20             # protocol sanity bound: the largest message
                                     # frame or a set of credentials, far below this
 MASTER_SOCK = "master.sock"         # under <root>/.ccroll
 CLIENT_STATE_FILE = "client.json"   # a client's own small state, under <root>/.ccroll
+CLIENT_SWAP_FILE = "client-swap.json"   # the swap a client is in the middle of, written ahead of it
+UNISSUED_FILE = ".ccroll-unissued"  # beside an account's credentials: `ccroll add` filed them, nobody was sent them
 CLIENT_CHROME_LINES = 4             # lines the client wraps around the frame it is sent
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$")  # account emails
@@ -710,6 +713,7 @@ def write_refreshed(cred_path: str, before: dict, creds: dict) -> bool:
         seen = oauth_of(read_json(cred_path)) or {}
         if seen.get("refreshToken") != before.get("refreshToken"):
             return False
+        follow_unissued(cred_path, login_tag(before), login_tag(oauth_of(creds)))
         write_json_atomic(cred_path, creds)
         return True
 
@@ -1087,6 +1091,10 @@ def load_state(cfg: Cfg) -> dict:
     state.setdefault("lanes", {})             # client host -> that lane's own keys
     state.setdefault("readings", {})          # account -> its newest good reading
     state.setdefault("lane_burn", None)       # this lane's burn before its last swap
+    state.setdefault("relogin", None)         # its account, while it runs the login before a re-login
+    for key in RELOGIN_KEYS:                  # … and what is known of that (see `mark_relogin`)
+        state.setdefault(key, None)
+    state.setdefault("stray", None)           # a live login here that is no account of the store
     return state
 
 
@@ -1132,7 +1140,8 @@ def new_lane_data() -> dict:
     return {"active": None, "active_since": 0, "last_swap": 0, "grace_until": 0,
             "touch_pending": False, "preload": [], "signal_crossed": [],
             "peak_hold": None, "peak_released": None, "pending": None,
-            "bare": False, "offline_since": None, "signal": True, "lane_burn": None}
+            "bare": False, "offline_since": None, "signal": True, "lane_burn": None,
+            "stray": None, **dict.fromkeys(RELOGIN_KEYS)}
 
 
 class Lane:
@@ -1307,6 +1316,236 @@ def store_identity(cfg: Cfg, email: str, ident: dict | None) -> str | None:
     return None
 
 
+# --- a re-login of an account a lane is on ---------------------------------------
+# `ccroll add` for an account already in the store files a new login: a second
+# line of tokens, beside the one a lane on that account is still running (a
+# login does not end the one before it).  Everywhere else the newest tokens a
+# lane reports for its account are the store's to keep; here they are the
+# login before, and filing them would put the store back on a login about to
+# lapse.  So the lane is marked — `relogin` in its own state: the account
+# whose store login is newer than what the lane runs.  While it is, nothing
+# the lane reports for that account is filed, and the master hands the lane
+# the store's login (`Master.maybe_renew`); the mark goes once that landed,
+# or once the lane is on another account.
+#
+# Three things hold, whatever arrives and in whatever order:
+#   I1  a machine's live file is never written with tokens older than what it
+#       holds of the same login — a refresh token rolled back is a login lost;
+#   I2  a newer login in the store is never replaced by an older login's tokens;
+#   I3  when it cannot be told which login a lane's tokens belong to, nothing
+#       is filed from it and nothing is sent to it: the account stays held,
+#       and the dashboard says what the owner must do.  Nothing is guessed.
+# They rest on tags compared for equality and on facts recorded as they
+# happen — who was on the account when a login was filed, which login a lane
+# was sent, whether it said it wrote it — never on comparing expiry times:
+#   relogin       (lane) the account whose store login is newer than its own
+#   relogin_was   (lane) the newest tokens it is known to run of the login before
+#   relogin_try   (this machine's lane) a hand-over's write begun, not yet
+#                 recorded: the live tokens it set out to replace
+#   relogin_lost  (lane) a hand-over went out and what became of it was never
+#                 learnt — I3: nothing more is sent until a login is filed
+#                 afresh, which no lane can be running
+#   unissued      (account, a file beside its credentials) `ccroll add`
+#                 filed this login, and it has left the store for nobody.
+#                 Tokens a lane reports for that account cannot come from it
+#                 then, so they are an older login's whoever reports them — a
+#                 lane the master never knew to be on the account included.
+RELOGIN_KEYS = ("relogin", "relogin_was", "relogin_try", "relogin_lost")
+
+
+def login_tag(oauth: dict | None) -> str | None:
+    """A login's tokens as state.json may keep them: a digest of the refresh
+    token.  Two credentials with the same tag are the same login; a swap
+    under way records the tag of what it sent."""
+    token = (oauth or {}).get("refreshToken")
+    return hashlib.sha256(token.encode()).hexdigest()[:16] if isinstance(token, str) and token else None
+
+
+def live_tag(cfg: Cfg) -> str | None:
+    """The tag of this machine's live login (a small read)."""
+    return login_tag(oauth_of(read_json(cfg.live_path)))
+
+
+def stored_tag(cfg: Cfg, name: str) -> str | None:
+    """The tag of the login the store holds for `name` (a small read)."""
+    return login_tag(oauth_of(read_json(os.path.join(cfg.root, name, CRED_FILE))))
+
+
+def set_relogin(state: "dict | Lane", name: str, was: str | None) -> None:
+    """Mark a lane as running a login of `name` older than the store's;
+    `was`: the tokens it runs, as far as they are known."""
+    state["relogin"], state["relogin_was"] = name, was
+    state["relogin_try"] = state["relogin_lost"] = None
+
+
+def clear_relogin(state: "dict | Lane") -> None:
+    for key in RELOGIN_KEYS:
+        state[key] = None
+
+
+def file_unissued(cred_path: str, creds: dict, wait: bool = True) -> None:
+    """File a login `ccroll add` captured, with the fact that it has left the
+    store for nobody (UNISSUED_FILE: the tag it was filed under, and the tag
+    it has now).  The fact first: a run ended between the two writes leaves
+    a fact about tokens the store does not hold, which nothing believes.
+    `wait` off: for a dashboard's own thread, which never waits for a lock."""
+    tag = login_tag(oauth_of(creds))
+    os.makedirs(os.path.dirname(cred_path), mode=0o700, exist_ok=True)
+    with cred_lock(cred_path, blocking=wait) as held:
+        if not held:
+            raise CcrollError(f"{cred_path} is being written right now — try again in a moment")
+        write_json_atomic(os.path.join(os.path.dirname(cred_path), UNISSUED_FILE),
+                          {"login": tag, "was": tag, "now": tag})
+        write_json_atomic(cred_path, creds)
+
+
+def follow_unissued(cred_path: str, before: str | None, after: str | None) -> None:
+    """A refresh made from the store is about to be filed: an unissued login
+    is still unissued, under its new tokens.  Written ahead of them, naming
+    both, so the fact holds whichever of the two the file is found with.
+    Under the credentials' lock."""
+    path = os.path.join(os.path.dirname(cred_path), UNISSUED_FILE)
+    fact = read_json(path)
+    if not isinstance(fact, dict):
+        return
+    if before and before in (fact.get("was"), fact.get("now")):
+        write_json_atomic(path, {"login": fact.get("login"), "was": before, "now": after})
+    else:
+        with contextlib.suppress(OSError):
+            os.unlink(path)               # a fact about other tokens than these
+
+
+def issue_login(cfg: Cfg, name: str, tag: str | None = None) -> None:
+    """The store's login of `name` is about to leave the store — written to
+    a live file, or sent to a client — and is unissued no longer: struck
+    before it goes, so that a run ended in between never takes for unsent a
+    login some machine is on.  With `tag` (the login that leaves), only when
+    that is the one the store holds.  Also for tokens filed from a live file
+    or a client's report: those are a login in use."""
+    if tag is None or tag == stored_tag(cfg, name):
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(cfg.root, name, UNISSUED_FILE))
+
+
+def unissued(cfg: Cfg, name: str) -> bool:
+    """Is the store's login of `name` one `ccroll add` filed that has left
+    the store for nobody?  The fact follows the login through the refreshes
+    made from the store, by any ccroll (`follow_unissued`); when the store
+    holds anything else — changed by another hand — nothing is known of it
+    any more, and the fact is dropped rather than stretched."""
+    path = os.path.join(cfg.root, name, UNISSUED_FILE)
+    fact = read_json(path)
+    if not isinstance(fact, dict):
+        return False
+    cur = stored_tag(cfg, name)
+    if cur and cur in (fact.get("was"), fact.get("now")):
+        return True
+    with contextlib.suppress(OSError):
+        os.unlink(path)
+    return False
+
+
+def behind_unissued(cfg: Cfg, name: str, tag: str | None) -> bool:
+    """Are `tag` — tokens a lane runs for `name` — provably a login older
+    than the store's?  They are when the store's has never left the store
+    and is not them."""
+    return bool(tag) and tag != stored_tag(cfg, name) and unissued(cfg, name)
+
+
+def mark_if_behind(cfg: Cfg, state: dict, name: str) -> bool:
+    """This machine's lane was just said to be on `name` (`ccroll adopt`):
+    mark it when its live login is provably older than the store's."""
+    tag = live_tag(cfg)
+    if state.get("relogin") != name and behind_unissued(cfg, name, tag):
+        set_relogin(state, name, tag)
+        return True
+    return False
+
+
+def place_login(cfg: Cfg, name: str, creds: dict, profile: str | None, wait: bool = True) -> None:
+    """A first login's files into the store: the profile `ccroll add` logged
+    in becomes the account's dir, in one rename — or, where a dir was left
+    without a login, the credentials are written into it."""
+    dest = os.path.join(cfg.root, name)
+    if not NAME_RE.match(name):
+        raise CcrollError(f"account email {name!r} is not usable as a directory name")
+    if os.path.isdir(dest):
+        file_unissued(os.path.join(dest, CRED_FILE), creds, wait)
+        return
+    if not profile or not os.path.basename(profile).startswith(".login-") or not os.path.isdir(profile) \
+            or os.path.realpath(os.path.dirname(profile)) != os.path.realpath(cfg.root):
+        raise CcrollError(f"no login profile of this store to move in for {name}")
+    # the captured login, not whatever the profile holds now (a /logout may
+    # have emptied it)
+    file_unissued(os.path.join(profile, CRED_FILE), creds, wait)
+    os.rename(profile, dest)
+
+
+def mark_relogin(state: dict, name: str, tag: str | None, prior: str | None = None,
+                 live: str | None = None) -> list:
+    """`ccroll add` just filed a login of `name` in the store (`tag`,
+    `file_unissued`): it has been sent to nobody, so every lane on the
+    account runs an older one, and is marked.  A lane live on the
+    account does by definition — its newest known tokens are `prior`, what
+    the store held until now — and so does a lane being swapped to it,
+    unless the swap was sent this very login, and a lane live on it since
+    before the store knew the account (`stray`), which now holds it if
+    nobody else does — this machine's own only while its live file (`live`,
+    by tag) is still that login.  A lane marked already keeps what is known
+    of its tokens; a hand-over to it left in doubt is in doubt no longer, since
+    whatever it took is older than this.  Takes the root state; returns the
+    hosts marked, None for this machine's own lane."""
+    lanes = [(None, state)] + sorted((state.get("lanes") or {}).items())
+    held = any(lane.get("active") == name or (lane.get("pending") or {}).get("to") == name
+               for _, lane in lanes)
+    marked = []
+    for host, lane in lanes:
+        pend = lane.get("pending") or {}
+        stray = lane.get("stray") or {}
+        if pend.get("to") == name:
+            behind, was = not tag or pend.get("login") != tag, pend.get("login")
+        elif lane.get("active") == name:
+            behind, was = True, prior
+        elif stray.get("email") == name and not held and not lane.get("active") and not pend \
+                and (host is not None or (live and live == stray.get("tag"))):
+            lane.update(active=name, active_since=now(), bare=False, stray=None, login_note=None)
+            behind, was, held = True, stray.get("tag"), True
+        else:
+            behind, was = False, None
+        if behind:
+            if lane.get("relogin") == name:
+                lane["relogin_try"] = lane["relogin_lost"] = None
+            else:
+                set_relogin(lane, name, was)
+            marked.append(host)
+    return marked
+
+
+def relogin_line(name: str, host: str, local: bool, online: "bool | None") -> str:
+    """What `ccroll add` says about a lane marked by a re-login.  `online`
+    is None when no master runs to hand the login over."""
+    if local:
+        return (f"{name} is the live login on this machine — " + (
+            "the dashboard moves its sessions onto the new login when it next runs (`ccroll`)"
+            if online is None else "its sessions are being moved onto the new login"))
+    if online is None:
+        return f"{name} is live on {host} — the master hands it the new login once both run"
+    if online:
+        return f"{name} is live on {host} — it is being handed the new login"
+    return f"{name} is live on {host}, which is offline — it is handed the new login when it links"
+
+
+def settle_relogin(state: "dict | Lane") -> None:
+    """Drop the mark of a lane that is no longer on the account it names,
+    nor being swapped to it: what it runs now is whatever it was sent."""
+    name = state.get("relogin")
+    if name and name not in (state.get("active"), (state.get("pending") or {}).get("to")):
+        if state.get("relogin_lost"):
+            add_event(state, f"left {name} with its new login's hand-over never confirmed — "
+                             f"if its reads fail, run `ccroll add` for {name} again")
+        clear_relogin(state)
+
+
 def harvest_into(cfg: Cfg, name: str | None) -> None:
     """Copy the live credentials back into `name`'s store dir.  Refresh
     tokens rotate, so the store must always hold the newest one.  Given the
@@ -1323,6 +1562,9 @@ def harvest_into(cfg: Cfg, name: str | None) -> None:
         with contextlib.suppress(OSError):
             if os.stat(path).st_mtime > os.stat(cfg.live_path).st_mtime:
                 return
+        if behind_unissued(cfg, name, login_tag(oauth_of(live))):
+            return                        # a login nobody was sent: the live one is older
+        issue_login(cfg, name)
         write_json_atomic(path, live)
 
 
@@ -1364,6 +1606,8 @@ def commit_swap(cfg: Cfg, state: "dict | Lane", name: str, reason: str,
     if prev and prev != name:
         record_lane_burn(state, prev)
     state["active"] = name
+    state["stray"] = None
+    settle_relogin(state)
     state["last_swap"] = now()
     state["active_since"] = state["last_swap"]
     state["grace_until"] = state["last_swap"] + cfg.grace
@@ -1453,7 +1697,11 @@ def do_swap(cfg: Cfg, state: "dict | Lane", target: Account, reason: str,
     period.  `preemptive` marks a move made while the previous account still
     had headroom; a natural (exhaustion or manual) swap ends the current
     cycle and re-arms --touch."""
-    creds, old, note = swap_live(cfg, state.get("active"), target)
+    prev = state.get("active")
+    # live tokens of an account logged in afresh since are the login before:
+    # never harvested over the new one
+    creds, old, note = swap_live(cfg, None if state.get("relogin") == prev else prev, target)
+    clear_relogin(state)                  # whatever it ran, it now runs the store's login
     detail = commit_swap(cfg, state, target.name, reason, snapshot, preemptive)
     if note:
         add_event(state, note)
@@ -1466,15 +1714,27 @@ def do_swap(cfg: Cfg, state: "dict | Lane", target: Account, reason: str,
     return detail
 
 
-def client_swap_write(cfg: Cfg, to: str, creds: dict, ident: dict | None) -> tuple[dict | None, str | None]:
+def client_swap_write(cfg: Cfg, to: str, creds: dict, ident: dict | None,
+                      journal: dict | None = None) -> tuple[dict | None, str | None]:
     """A client carrying out the swap the master sent: the same live write
     as `swap_live`, on this machine.  Returns (the credentials that were
     live — the previous account's newest tokens, for the master's store —,
     the identity note).  The re-check follows SWAP_VERIFY_DELAY_S later
-    (`client_swap_recheck`)."""
+    (`client_swap_recheck`).
+
+    `journal` (its path, the swap's id, the account being left when it is
+    known): the swap is written down ahead of the live write — which login
+    goes in, which tokens it replaces, and those tokens — so that a run
+    ended between the write and its report leaves the next one able to say
+    what happened (`Client.recover`), from the file and not from a guess."""
     if not oauth_of(creds):
         raise CcrollError(f"the master sent no usable credentials for {to}")
     old_creds = read_json(cfg.live_path)
+    if journal:
+        write_json_atomic(journal["path"], {
+            "id": journal.get("id"), "to": to, "login": login_tag(oauth_of(creds)),
+            "was": login_tag(oauth_of(old_creds)), "from": journal.get("from"),
+            "from_credentials": old_creds})
     write_json_atomic(cfg.live_path, creds)
     # From here the swap has happened: this machine is on `to`, whatever
     # else fails, and the result must say so — a failure reported now would
@@ -1487,13 +1747,13 @@ def client_swap_write(cfg: Cfg, to: str, creds: dict, ident: dict | None) -> tup
     return old_creds, note
 
 
-def client_swap_step(cfg: Cfg, to: str, creds: dict, ident: dict | None,
-                     name_token: str | None) -> tuple[dict | None, str | None, str | None]:
+def client_swap_step(cfg: Cfg, to: str, creds: dict, ident: dict | None, name_token: str | None,
+                     journal: dict | None = None) -> tuple[dict | None, str | None, str | None]:
     """A client's swap for a worker: the write first, then — when the live
     login it replaced was not one the client knew — naming that login by
     its (still valid) token.  (credentials that were live, identity note,
     the name found.)"""
-    old_creds, note = client_swap_write(cfg, to, creds, ident)
+    old_creds, note = client_swap_write(cfg, to, creds, ident, journal)
     return old_creds, note, (fetch_email(name_token) if name_token else None)
 
 
@@ -3453,24 +3713,36 @@ class LiveMonitor:
                 if known == email and name in existing:
                     state["active"] = name
                     state["active_since"] = now()
+                    state["stray"] = None
+                    settle_relogin(state)
+                    # the store's login of it has never left the store: this
+                    # one is older, is harvested nowhere, and is replaced
+                    tag = login_tag(oauth)
+                    if state.get("relogin") != name and behind_unissued(cfg, name, tag):
+                        set_relogin(state, name, tag)
                     add_event(state, f"external login detected → {name}")
                     save_state(cfg, state)
                     return f"external login detected → {name}"
         state["active"] = None
+        # which account it is, should `ccroll add` file it (`mark_relogin`)
+        state["stray"] = {"email": email, "tag": login_tag(oauth)} if email else None
+        settle_relogin(state)
         add_event(state, "unknown login in live config — rotation paused (run `ccroll adopt`)")
         save_state(cfg, state)
         return "unknown login — rotation paused"
 
 
 def identify_live(cfg: Cfg, token: str, active: str | None,
-                  active_email: str | None) -> tuple[str | None, str | None]:
+                  active_email: str | None, file: bool = True) -> tuple[str | None, str | None]:
     """Name a live login by its profile (a request: a worker's job), and when
     it is the active account's own — the CLI refreshed its token — file the
     new tokens into the store straight away, so the refresh token the CLI
-    just rotated is never lost.  Returns (email, a note when filing failed)."""
+    just rotated is never lost.  Not with `file` off: the store holds a
+    newer login of that account, and these are the one before.  Returns
+    (email, a note when filing failed)."""
     email = fetch_email(token)
     note = None
-    if email and active and email == active_email:
+    if file and email and active and email == active_email:
         try:
             harvest_into(cfg, active)
         except OSError as e:
@@ -3594,6 +3866,47 @@ def client_holdings(state: dict) -> dict:
             if name:
                 out.setdefault(name, host)
     return out
+
+
+REMOVED_DIR = ".removed"               # under the store: `ccroll remove` moves accounts here
+
+
+def live_is(cfg: Cfg, acc: Account) -> bool:
+    """Do this machine's live credentials belong to `acc`?  The same tokens in
+    both files say so whatever state.json remembers."""
+    live, stored = oauth_of(read_json(cfg.live_path)), oauth_of(acc.read())
+    if not live or not stored:
+        return False
+    return any(live.get(k) and live.get(k) == stored.get(k) for k in ("refreshToken", "accessToken"))
+
+
+def removal_blocker(name: str, holder: str, local: bool = False) -> str:
+    """Why `name` may not leave the store: `holder` (a host; this one when
+    `local`) is live on it or being swapped to it."""
+    if local:
+        return (f"{name} is the live login on this machine — `ccroll switch <another account>` "
+                f"first, then remove it")
+    return (f"{name} is live on client {holder} — move that host off it first, or, if {holder} "
+            f"is gone for good, `ccroll release {holder}`")
+
+
+def stash_account(cfg: Cfg, name: str) -> str:
+    """Move `name`'s store dir under <root>/.removed/, where no listing sees
+    it, and return where it went.  One rename, under the account's lock, so
+    no refresh can be writing its credentials meanwhile."""
+    if not NAME_RE.match(name):
+        raise CcrollError(f"{name!r} is not an account name")
+    src = os.path.join(cfg.root, name)
+    if not os.path.isfile(os.path.join(src, CRED_FILE)):
+        raise CcrollError(f"no such account: {name!r}")
+    bin_dir = os.path.join(cfg.root, REMOVED_DIR)
+    os.makedirs(bin_dir, mode=0o700, exist_ok=True)
+    dest = os.path.join(bin_dir, f"{name}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
+    if os.path.exists(dest):
+        raise CcrollError(f"{dest} already exists — try again in a second")
+    with cred_lock(os.path.join(src, CRED_FILE)):
+        os.rename(src, dest)
+    return dest
 
 
 # --- master socket --------------------------------------------------------------
@@ -3820,6 +4133,7 @@ class LaneRt:
         self.conn: Conn | None = None
         self.pending_snapshot: Usage | None = None
         self.want_rotate: str | None = None   # an [r] that came while the lane was busy
+        self.renew_at = 0.0                   # when a re-login's hand-over is next tried
         self.key = f"lane:{ls.host}"          # its one slot for work in flight
 
     @property
@@ -3840,6 +4154,7 @@ def swap_live(cfg: Cfg, prev: str | None, target: Account) -> tuple[dict, dict, 
     old = oauth_of(read_json(cfg.live_path)) or {}
     harvest_into(cfg, prev)
     creds = prepare_creds(cfg, target)
+    issue_login(cfg, target.name, login_tag(oauth_of(creds)))
     write_json_atomic(cfg.live_path, creds)
     # from here the swap has happened, whatever else fails
     note = None
@@ -3849,6 +4164,19 @@ def swap_live(cfg: Cfg, prev: str | None, target: Account) -> tuple[dict, dict, 
         except OSError as e:
             note = f"identity left as-is: {e.strerror or e}"
     return creds, old, note
+
+
+def renew_live(cfg: Cfg, target: Account) -> tuple[dict, dict]:
+    """A re-login's file work on this machine, for a worker: the store's
+    login of the account the live file is already on, written in place of
+    the login before it.  Nothing is harvested — the live tokens are that
+    older login's — and no identity changes: it is the same account.
+    Returns (the credentials written, the live oauth they replaced)."""
+    old = oauth_of(read_json(cfg.live_path)) or {}
+    creds = prepare_creds(cfg, target)
+    issue_login(cfg, target.name, login_tag(oauth_of(creds)))
+    write_json_atomic(cfg.live_path, creds)
+    return creds, old
 
 
 def reassert_live(cfg: Cfg, creds: dict, old: dict, target: str) -> bool:
@@ -4121,9 +4449,11 @@ class Master:
 
     def store_creds(self, name: str, creds: dict | None) -> bool:
         """File credentials a client reported for an account it is (or was
-        until this very swap) live on.  What a client reports is always the
-        newest its machine has: it reads them off its live file as they
-        change, and the stream keeps them in order.  The one message that can
+        until this very swap) live on — never called for one logged in
+        afresh since (the lane's `relogin`): those are the login before.
+        What a client reports is always the newest its machine has: it reads
+        them off its live file as they change, and the stream keeps them in
+        order.  The one message that can
         arrive late — a swap result resent after a lost link — is applied
         only while its swap is still pending (`on_swapped`), before the
         account could have been refreshed or handed on here, so nothing can
@@ -4134,6 +4464,7 @@ class Master:
         path = os.path.join(self.cfg.root, name, CRED_FILE)
         with cred_lock(path):              # held already: taken by `take_messages`
             if oauth_of(read_json(path)) != oauth:
+                issue_login(self.cfg, name)   # a login in use somewhere
                 write_json_atomic(path, creds)
         return True
 
@@ -4547,7 +4878,9 @@ class Master:
             add_event(ls, "peak-hour hold ended by keypress")
             self.clear_hold_notice(lr)
         if ls.get("pending"):
-            lr.notice = f"a swap to {ls['pending'].get('to')} is already under way"
+            lr.notice = (f"the new login for {ls['pending'].get('to')} is being handed over — "
+                         f"rotate once it has landed" if ls["pending"].get("renew")
+                         else f"a swap to {ls['pending'].get('to')} is already under way")
             return
         what = self.tasks.get(lr.key)
         if what and what.startswith(("swapping", "preparing")):
@@ -4582,7 +4915,10 @@ class Master:
         prev = ls.get("active")
         args = (lr, prev, target, reason, snapshot, preemptive, parking, verb)
         if lr.local:
-            ok = self.submit(lr.key, f"swapping to {target}", swap_live, cfg, prev, acc, urgent=True,
+            # live tokens of an account logged in afresh since are the login
+            # before: never harvested over the new one
+            leaving = None if ls.get("relogin") == prev else prev
+            ok = self.submit(lr.key, f"swapping to {target}", swap_live, cfg, leaving, acc, urgent=True,
                              then=lambda v, e: self.on_local_swapped(*args, v, e))
         else:
             ok = self.submit(lr.key, f"preparing {target} for {lr.host}", prepare_creds, cfg, acc,
@@ -4608,6 +4944,9 @@ class Master:
             return
         creds, old, note = v
         detail = commit_swap(cfg, ls, target, reason, snapshot, preemptive)
+        if login_tag(oauth_of(creds)) != stored_tag(cfg, target):
+            # a re-login was filed as the swap read the store
+            set_relogin(ls, target, login_tag(oauth_of(creds)))
         if note:
             add_event(ls, note)
         self.remember_swap_read(target, snapshot)
@@ -4626,18 +4965,20 @@ class Master:
     def start_reassert(self) -> None:
         if self.reassert is None:
             return
-        creds, old, target = self.reassert
+        creds, old, target = self.reassert[:3]
         if not self.submit("reassert", "re-checking the swap", reassert_live, self.cfg, creds, old,
                            target, then=self.on_reasserted):
             self.at(now() + SWAP_VERIFY_DELAY_S, self.start_reassert)
 
     def on_reasserted(self, again, e) -> None:
-        self.reassert = None
+        done, self.reassert = self.reassert, None
         if e is not None and not isinstance(e, OSError):
             raise e
         if again:
             add_event(self.local.ls, "re-asserted swap over a concurrent write")
             save_state(self.cfg, self.state)
+        if done is not None and len(done) > 3:    # a hand-over's re-check
+            self.renew_rechecked(self.local, done[2], login_tag(oauth_of(done[0])), live_tag(self.cfg))
         self.monitor.note_own_write()
 
     def on_prepared(self, lr: LaneRt, prev, target, reason, snapshot, preemptive, parking,
@@ -4651,8 +4992,14 @@ class Master:
             lr.notice = ""                # the link went or the lane moved meanwhile: decided afresh
             return
         sid = f"{lr.host}-{int(now() * 1000):x}"
+        # `login`: which login was sent, should the account be logged in
+        # afresh before this lands (`mark_relogin`) — or have been just now
         ls["pending"] = {"id": sid, "to": target, "reason": reason, "preemptive": preemptive,
-                         "parking": parking, "verb": verb, "t": now()}
+                         "parking": parking, "verb": verb, "t": now(),
+                         "login": login_tag(oauth_of(creds))}
+        if ls["pending"]["login"] != stored_tag(cfg, target):
+            set_relogin(ls, target, ls["pending"]["login"])
+        issue_login(cfg, target, ls["pending"]["login"])
         self.guard()
         lr.pending_snapshot = snapshot
         lr.conn.send({"type": "swap", "id": sid, "to": target, "credentials": creds,
@@ -4685,6 +5032,244 @@ class Master:
         save_state(self.cfg, ls)
         lr.next_poll = 0.0
 
+    # --- a re-login of a lane's account ---------------------------------------
+    def maybe_renew(self, lr: LaneRt) -> None:
+        """A lane marked as running the login before a re-login (`relogin`)
+        is handed the store's: written to this machine's live file, or sent
+        to a client as a swap to the account it is already on — the message
+        every client knows, carried out as any swap is.  It is not a
+        rotation: nothing is committed, no signal goes out, and the sessions
+        see what a token refresh shows them, a credentials file that
+        changed.  Paused or not: this decides nothing about which account.
+
+        Only ever to a lane whose tokens cannot come from the store's login
+        (I1) — which a marked lane's cannot, until a hand-over to it goes
+        out; one left in doubt (`relogin_lost`) is sent nothing more."""
+        cfg, ls = self.cfg, lr.ls
+        settle_relogin(ls)
+        name = ls.get("relogin")
+        if not name or ls.get("relogin_lost") or ls.get("active") != name or ls.get("pending") \
+                or not lr.online() or not self.lane_free(lr) or now() < lr.renew_at:
+            return
+        try:
+            acc = get_account(cfg, name)
+        except CcrollError:
+            return
+        if lr.local:
+            live = live_tag(cfg)
+            if live == stored_tag(cfg, name):
+                self.renewed(lr, name)    # written already, by a run that ended before saying so
+                return
+            tried, ls["relogin_try"] = ls.get("relogin_try"), None
+            if tried and live != tried:
+                # a write the last run began and never recorded, and the live
+                # file is neither what it set out to replace nor the store's
+                self.renew_lost(lr, name, {"login": stored_tag(cfg, name)})
+                return
+            # written ahead of the write, as a client's swap is (`client_swap_write`)
+            ls["relogin_try"] = ls["relogin_was"] = live
+            save_state(cfg, ls)
+            self.submit(lr.key, f"renewing the login of {name}", renew_live, cfg, acc, urgent=True,
+                        then=lambda v, e: self.on_local_renewed(lr, name, v, e))
+        else:
+            self.submit(lr.key, f"preparing the new login of {name} for {lr.host}", prepare_creds,
+                        cfg, acc, urgent=True, then=lambda v, e: self.on_renew_prepared(lr, name, v, e))
+
+    def renew_failed(self, lr: LaneRt, name: str, why) -> None:
+        """Tried again at the lane's own cadence; the mark stays."""
+        lr.renew_at = now() + self.cfg.interval
+        note = f"new login for {name} not handed over yet: {why}"
+        if note != lr.notice:
+            add_event(lr.ls, note)
+        lr.notice = note
+        save_state(self.cfg, lr.ls)
+
+    def renewed(self, lr: LaneRt, name: str) -> None:
+        clear_relogin(lr.ls)
+        lr.notice = f"now on the new login for {name}"
+        add_event(lr.ls, lr.notice)
+        save_state(self.cfg, lr.ls)
+
+    def renew_lost(self, lr: LaneRt, name: str, lost: dict) -> None:
+        """I3: a hand-over went out and it cannot be told whether the lane
+        took it — its tokens are neither the ones sent nor the ones it was
+        known to run.  Sending again could roll its login back, filing what
+        it reports could put the store back on the old one: neither is done,
+        the account stays held, and the owner is told what settles it — a
+        login filed afresh, which no lane can be running (`mark_relogin`)."""
+        lr.ls["relogin_lost"] = lost
+        lr.notice = ""
+        add_event(lr.ls, f"cannot tell whether {name} took its new login here (the hand-over was "
+                         f"interrupted) — run `ccroll add` for {name} again")
+        save_state(self.cfg, lr.ls)
+
+    def on_local_renewed(self, lr: LaneRt, name: str, v, e) -> None:
+        lr.ls["relogin_try"] = None
+        if e is not None:
+            if not isinstance(e, (CcrollError, OSError)):
+                raise e
+            self.renew_failed(lr, name, e)    # nothing was written: both writes are atomic
+            return
+        creds, old = v
+        self.monitor.note_own_write()
+        if login_tag(oauth_of(creds)) == stored_tag(self.cfg, name):
+            self.renewed(lr, name)
+        else:                             # a newer one still was filed meanwhile: it follows
+            lr.ls["relogin_was"] = login_tag(oauth_of(creds))
+            save_state(self.cfg, lr.ls)
+        # the same re-check a swap is owed: a refresh of the login before,
+        # finishing just now, must not be written back over this
+        self.reassert = (creds, old, name, True)
+        self.at(now() + SWAP_VERIFY_DELAY_S, self.start_reassert)
+
+    def renew_rechecked(self, lr: LaneRt, name: str, sent: str | None, seen: str | None) -> None:
+        """What the re-check a moment after this machine's hand-over found
+        live (`seen`), against what was written (`sent`).  Other tokens — neither
+        those nor the ones replaced, which the re-check itself writes over —
+        are a refresh that landed in between: of the new login, or of the
+        one before, finishing late.  Which, cannot be told (I3) — unless the
+        store holds a login filed since, which both are older than."""
+        ls = lr.ls
+        if seen == sent or ls.get("active") != name:
+            return
+        if ls.get("relogin") == name:     # a newer login waits for it: this is what it runs
+            ls["relogin_was"] = seen
+            save_state(self.cfg, ls)
+            return
+        set_relogin(ls, name, None)
+        self.renew_lost(lr, name, {"login": sent})
+
+    def on_renew_prepared(self, lr: LaneRt, name: str, creds, e) -> None:
+        ls = lr.ls
+        if e is not None:
+            if not isinstance(e, (CcrollError, OSError)):
+                raise e
+            self.renew_failed(lr, name, e)
+            return
+        if lr.conn is None or ls.get("active") != name or ls.get("relogin") != name or ls.get("pending"):
+            return                        # the link went or the lane moved meanwhile: decided afresh
+        sid = f"{lr.host}-{int(now() * 1000):x}"
+        ls["pending"] = {"id": sid, "to": name, "renew": True, "t": now(),
+                         "login": login_tag(oauth_of(creds))}
+        issue_login(self.cfg, name, ls["pending"]["login"])
+        lr.conn.send({"type": "swap", "id": sid, "to": name, "credentials": creds,
+                      "identity": stored_identity(self.cfg, name)})
+        lr.notice = f"handing {lr.host} the new login for {name} …"
+        save_state(self.cfg, ls)
+
+    def finish_renew(self, lr: LaneRt, pend: dict, result: dict) -> None:
+        """The client's answer to a hand-over.  The tokens it returns are the
+        login before and are filed nowhere; the mark goes when what it was
+        sent is still what the store holds."""
+        ls, name = lr.ls, pend["to"]
+        ls["pending"] = None
+        if not result.get("ok"):          # not written: it runs what it ran
+            self.renew_failed(lr, name, result.get("error") or "the client could not write it")
+            return
+        lr.notice = ""
+        if result.get("reasserted"):
+            add_event(ls, "re-asserted the new login over a concurrent write")
+        # a client that says what its own re-check left live (by tag): other
+        # tokens than it wrote are a refresh that landed in between, of the
+        # new login or of the one before — which, cannot be told (I3)
+        sent = pend.get("login")
+        seen = result.get("live") if isinstance(result.get("live"), str) and result.get("live") else sent
+        if sent != stored_tag(self.cfg, name):
+            ls["relogin_was"] = seen      # a newer one still was filed meanwhile: it follows
+        elif seen == sent:
+            self.renewed(lr, name)
+        else:
+            self.renew_lost(lr, name, {"login": sent})
+        save_state(self.cfg, ls)
+
+    def renew_unanswered(self, lr: LaneRt, pend: dict, holds: str | None, tag: str | None,
+                         swaps: dict | None) -> None:
+        """A hand-over whose answer never came, and the host is back: did it
+        take the login?  Told from what is known, or not at all (I3).
+        `tag`: the tokens it says it runs.  `swaps`: what a client that
+        writes its swaps down ahead (`Client.recover`) says of them — it
+        would have brought the result of any it carried out, so one it does
+        not name as in doubt never began."""
+        ls, name, sent = lr.ls, pend["to"], pend.get("login")
+        if holds != name:
+            return                        # off the account: the mark goes with it (`settle_relogin`)
+        if sent != stored_tag(self.cfg, name):
+            # the store holds another login than the one sent: when that is a
+            # login filed since, and unsent, whatever the host took is older
+            if not unissued(self.cfg, name):
+                self.renew_lost(lr, name, {"id": pend.get("id"), "login": sent})
+            return
+        if tag == sent:
+            return                        # it runs it: `adopt_login` drops the mark
+        if swaps is not None:
+            if swaps.get("unsure") != pend.get("id"):
+                return                    # never begun there: sent again
+        elif tag and tag == ls.get("relogin_was"):
+            return                        # the very tokens it ran before: not written, sent again
+        self.renew_lost(lr, name, {"id": pend.get("id"), "login": sent})
+
+    def marked_lines(self, name: str, marked: list) -> tuple[str, list]:
+        """The lanes `mark_relogin` marked, set going: (what the command
+        prints about them, their hosts)."""
+        hosts, said = [], []
+        for host in marked:
+            lr = self.local if host is None else self.remote.get(host)
+            if lr is None:
+                continue
+            lr.renew_at = 0.0
+            hosts.append(lr.host)
+            add_event(lr.ls, f"new login for {name} filed — " + (
+                "handing it over" if lr.online() else "handed over once this host links"))
+            said.append(relogin_line(name, lr.host, lr.local, lr.online()))
+        return " · ".join(said), hosts
+
+    def file_relogin(self, name: str, creds: dict | None) -> tuple[bool, str, list]:
+        """`ccroll add` logged an account of the store in afresh.  The login
+        is filed here, by the master, in the same turn that marks the lanes
+        running the one before — under the account's locks, which
+        `take_messages` holds — so no report of theirs can land in between
+        and be filed over it.  (done, a line for the command to print, the
+        hosts marked.)"""
+        oauth = oauth_of(creds)
+        if not oauth or name not in {acc.name for acc in self.accounts}:
+            return False, f"{name} is not an account of this store", []
+        path = os.path.join(self.cfg.root, name, CRED_FILE)
+        prior = stored_tag(self.cfg, name)
+        try:
+            file_unissued(path, creds, wait=False)    # held already: taken by `take_messages`
+        except (CcrollError, OSError) as e:
+            return False, str(e), []
+        ends = oauth.get("refreshTokenExpiresAt")
+        if isinstance(ends, (int, float)):
+            self.login_ends[name] = ends / 1000.0
+        said, hosts = self.marked_lines(name, mark_relogin(
+            self.state, name, login_tag(oauth), prior, live_tag(self.cfg)))
+        return True, said, hosts
+
+    def file_added(self, name: str, creds: dict | None, profile: str | None) -> tuple[bool, str, list]:
+        """`ccroll add` logged in an account the store does not hold.  Its
+        login is moved into the store here, by the master, in the turn that
+        records it as unsent (`unissued`) and marks a lane already live on
+        that account — so that lane's next report, an older login of it, is
+        never filed over this one.  (done, a line for the command to print,
+        the hosts marked.)"""
+        oauth = oauth_of(creds)
+        if not oauth or not NAME_RE.match(name):
+            return False, f"{name!r} with these credentials is not usable as an account", []
+        if os.path.isfile(os.path.join(self.cfg.root, name, CRED_FILE)):
+            return False, f"{name} is in the store already", []
+        try:
+            place_login(self.cfg, name, creds, profile, wait=False)
+        except (CcrollError, OSError) as e:
+            return False, str(e), []
+        self.accounts[:] = list_accounts(self.cfg)
+        ends = oauth.get("refreshTokenExpiresAt")
+        if isinstance(ends, (int, float)):
+            self.login_ends[name] = ends / 1000.0
+        said, hosts = self.marked_lines(name, mark_relogin(
+            self.state, name, login_tag(oauth), None, live_tag(self.cfg)))
+        return True, said, hosts
+
     # --- this machine's live file ---------------------------------------------
     def check_live(self) -> None:
         """A change to the live file nobody here made — the CLI's own token
@@ -4698,8 +5283,10 @@ class Master:
             return
         st = self.state
         active = st.get("active")
+        # tokens of an account logged in afresh since are named, never filed
         self.submit("live-id", "naming the live login", identify_live, self.cfg,
-                    oauth["accessToken"], active, st["emails"].get(active), urgent=True,
+                    oauth["accessToken"], active, st["emails"].get(active),
+                    st.get("relogin") != active, urgent=True,
                     then=lambda email, e: self.on_live_named(oauth, email, e))
 
     def on_live_named(self, oauth: dict, v, e) -> None:
@@ -4746,6 +5333,8 @@ class Master:
                                           if isinstance(r, dict)]
         elif kind == "creds":
             names = [msg.get("email")]
+        elif kind == "note":
+            names = [msg.get("relogin"), msg.get("added")]
         elif kind == "swapped":
             names = [msg.get("from")]
         return [os.path.join(self.cfg.root, n, CRED_FILE) for n in names
@@ -4787,6 +5376,9 @@ class Master:
         if kind == "release":
             self.on_release(c, str(msg.get("host") or ""))
             return
+        if kind == "remove":
+            self.on_remove(c, str(msg.get("name") or ""))
+            return
         if kind == "note":
             self.on_note(c, msg)
             return
@@ -4801,7 +5393,16 @@ class Master:
         if kind == "beat":
             self.take_beat(c, msg)
         elif kind == "creds":
-            self.adopt_login(lr, _str(msg.get("email")), _obj(msg.get("credentials")), True)
+            email, pend = _str(msg.get("email")), lr.ls.get("pending") or {}
+            if pend.get("unsure") and email:
+                # the swap its host could not vouch for (`on_hello`): the login
+                # it now names says whether it was written
+                if email == pend.get("to"):
+                    self.finish_swap(lr, pend, {"ok": True})
+                else:
+                    lr.ls["pending"] = None
+                    add_event(lr.ls, f"swap to {pend.get('to')} never reached this host — it is on {email}")
+            self.adopt_login(lr, email, _obj(msg.get("credentials")), True)
         elif kind == "swapped":
             self.on_swapped(lr, msg)
         elif kind == "rotate":
@@ -4882,15 +5483,32 @@ class Master:
         # tokens of the accounts this host left
         for result in returns:
             self.on_swapped(lr, result, reply=False)
+        # a client that writes its swaps down ahead says which are under way
+        # there right now, and which one it began and cannot vouch for
+        swaps = msg.get("swaps") if isinstance(msg.get("swaps"), dict) else None
+        under_way = (swaps or {}).get("open")
+        unverified = bool(msg.get("unverified"))
         pend = ls.get("pending")
-        if pend:
+        if pend and isinstance(under_way, list) and pend.get("id") in under_way:
+            pass                          # being carried out as it links: its result follows
+        elif pend and pend.get("renew"):
+            # a hand-over with no result: did it land?
+            ls["pending"] = None
+            self.renew_unanswered(lr, pend, holds,
+                                  None if unverified else login_tag(oauth_of(creds)), swaps)
+        elif pend:
             if holds == pend.get("to"):
                 self.finish_swap(lr, pend, {"ok": True})   # it landed; its report was lost
+            elif swaps is not None and swaps.get("unsure") == pend.get("id") and (unverified or not holds):
+                # begun there, and the host can neither tell whether it was
+                # written nor name its login just now: both accounts stay
+                # held until it can (its next `creds`, or hello)
+                ls["pending"] = dict(pend, unsure=True)
             else:
                 ls["pending"] = None
                 add_event(ls, f"swap to {pend.get('to')} never reached this host — "
                               f"it stays on {holds or 'no account'}")
-        self.adopt_login(lr, holds, creds, bool(msg.get("live")), bool(msg.get("unverified")))
+        self.adopt_login(lr, holds, creds, bool(msg.get("live")), unverified)
         add_event(ls, "linked" + (f" (offline since {fmt_clock(was)})" if was else ""))
         c.last_frame = None
         c.send({"type": "welcome", "host": host, "master": self.host})
@@ -4903,13 +5521,28 @@ class Master:
         _str(result.get("id")), _str(result.get("from")), _obj(result.get("from_credentials"))
         _str(result.get("error")), _str(result.get("identity_note"))
         pend = lr.ls.get("pending") or {}
-        if pend and pend.get("id") == result.get("id"):
+        lost = lr.ls.get("relogin_lost") or {}
+        if pend and pend.get("id") == result.get("id") and pend.get("renew"):
+            self.finish_renew(lr, pend, result)
+        elif pend and pend.get("id") == result.get("id"):
             name = result.get("from")
             # the account left, with the newest tokens the client had for it —
-            # unless another lane is on it, whose own copy is the live one
-            if result.get("ok") and name and name not in self.holdings(lr):
+            # unless another lane is on it, whose own copy is the live one, or
+            # it was logged in afresh since, and these are the login before
+            if result.get("ok") and name and name not in self.holdings(lr) \
+                    and name != lr.ls.get("relogin") \
+                    and not behind_unissued(self.cfg, name,
+                                            login_tag(oauth_of(result.get("from_credentials")))):
                 self.store_creds(name, result.get("from_credentials"))
             self.finish_swap(lr, pend, result)
+        elif result.get("id") and lost.get("id") == result.get("id") and lr.ls.get("relogin"):
+            # the answer, after all, to a hand-over given up as in doubt
+            name = lr.ls["relogin"]
+            if not result.get("ok"):
+                lr.ls["relogin_lost"] = None       # not written: it is sent again
+            elif lost.get("login") == stored_tag(self.cfg, name):
+                self.renewed(lr, name)
+            save_state(self.cfg, lr.ls)
         if reply and lr.conn:
             lr.conn.send({"type": "ack", "id": result.get("id")})
 
@@ -4926,7 +5559,8 @@ class Master:
         not known to be that account's."""
         ls = lr.ls
         prev = ls.get("active")
-        note = None
+        note, stray = None, None
+        tag = login_tag(oauth_of(creds))
         if unverified and email:
             if email != prev and email in {acc.name for acc in list_accounts(self.cfg)} \
                     and email not in self.holdings(lr):
@@ -4935,6 +5569,7 @@ class Master:
             if note != ls.get("login_note"):
                 add_event(ls, note)
             ls["login_note"] = note
+            settle_relogin(ls)
             save_state(self.cfg, self.state)
             return
         if not email:
@@ -4946,11 +5581,29 @@ class Master:
                 note = f"{prev} is no longer live there"
         elif email not in {acc.name for acc in list_accounts(self.cfg)}:
             ls["active"], ls["bare"] = None, False
+            # which account, and on which tokens, should `ccroll add` file it
+            stray = {"email": email, "tag": tag}
             note = f"live login {email} is not in the store — this host is not rotated (add it on the master)"
         else:
             ls["bare"] = False
             other = self.holdings(lr).get(email)
-            if other is None:
+            if other is None and ls.get("relogin") != email \
+                    and behind_unissued(self.cfg, email, tag):
+                # the store's login of it has left the store for nobody: this
+                # host, which nothing said was on the account, runs an older one
+                set_relogin(ls, email, tag)
+                lr.renew_at = 0.0
+                add_event(ls, f"runs an older login of {email} than the one `ccroll add` filed — "
+                              f"it is handed the store's")
+            if ls.get("relogin") == email:
+                # an account logged in afresh since: what this host runs is
+                # filed nowhere (`maybe_renew` hands it the new login) — unless
+                # it is the store's own, handed over with the result lost
+                if tag and tag == stored_tag(self.cfg, email) and not ls.get("pending"):
+                    self.renewed(lr, email)
+                elif tag:
+                    ls["relogin_was"] = tag
+            if other is None and ls.get("relogin") != email:
                 self.store_creds(email, creds)
             if prev != email:
                 ls["active"] = email
@@ -4961,6 +5614,8 @@ class Master:
         if note and note != ls.get("login_note"):
             add_event(ls, note)
         ls["login_note"] = note
+        ls["stray"] = stray
+        settle_relogin(ls)
         save_state(self.cfg, self.state)
 
     def on_disconnect(self, c: Conn) -> None:
@@ -4992,14 +5647,54 @@ class Master:
         c.send({"type": "released", "ok": ok, "msg": text})
         c.closing = True
 
+    def on_remove(self, c: Conn, name: str) -> None:
+        """`ccroll remove` while this master runs: the store is its own, so it
+        makes the move — never while a lane is on the account or a swap has
+        claimed it, and only with the account's locks free (no refresh of it
+        in flight).  The rename is all it does here; `--purge` deletes the
+        moved dir in the command, off this thread."""
+        ok, dest, text = False, None, None
+        holder = self.holdings().get(name) or self.claims.get(name)
+        if holder is not None:
+            text = removal_blocker(name, holder, local=holder == self.host)
+        else:
+            with try_hold([os.path.join(self.cfg.root, name, CRED_FILE)]) as held:
+                if not held:
+                    text = f"{name} is being refreshed or read right now — try again in a moment"
+                else:
+                    try:
+                        dest = stash_account(self.cfg, name)
+                        ok, text = True, f"account removed: {name}"
+                    except (CcrollError, OSError) as e:
+                        text = str(e)
+        if ok:
+            self.accounts[:] = list_accounts(self.cfg)
+            self.usages.pop(name, None)
+            self.last_good.pop(name, None)
+            self.seed_view.pop(name, None)
+            self.login_ends.pop(name, None)
+            add_event(self.state, text + " (by command)")
+            save_state(self.cfg, self.state)
+        c.send({"type": "removed", "ok": ok, "msg": text, "dest": dest})
+        c.closing = True
+
     def on_note(self, c: Conn, msg: dict) -> None:
         """A local command's line for the log — and, from `ccroll add` and
         `ccroll adopt`, the account it filed, and from `adopt` that it is the
         live login here: the running master owns state.json and rewrites it
         from memory, so a command saving it directly would be undone."""
         text, email, live = _str(msg.get("event")), _str(msg.get("email")), _str(msg.get("live"))
+        relogin, creds = _str(msg.get("relogin")), _obj(msg.get("credentials"))
+        added, profile = _str(msg.get("added")), _str(msg.get("profile"))
         self.accounts[:] = list_accounts(self.cfg)
-        ok, reply = True, "recorded"
+        ok, reply, hosts = True, "recorded", []
+        if relogin or added:
+            ok, reply, hosts = (self.file_relogin(relogin, creds) if relogin
+                                else self.file_added(added, creds, profile))
+            if not ok:                    # nothing filed, nothing logged: the command is told
+                c.send({"type": "noted", "ok": False, "msg": reply})
+                c.closing = True
+                return
         if email:
             self.state["emails"][email] = email
         if text:
@@ -5010,9 +5705,14 @@ class Master:
                 ok, reply = False, f"{live} is live on {other} — not marked live here"
             elif live in {acc.name for acc in self.accounts}:
                 self.state["active"], self.state["active_since"] = live, now()
+                self.state["stray"] = None
+                settle_relogin(self.state)
+                mark_if_behind(self.cfg, self.state, live)
                 add_event(self.state, f"live login is {live}")
         save_state(self.cfg, self.state)
-        c.send({"type": "noted", "ok": ok, "msg": reply})
+        # `relogin` / `added` back: the word that this master filed the login itself
+        c.send({"type": "noted", "ok": ok, "msg": reply, "relogin": relogin, "added": added,
+                "hosts": hosts})
         c.closing = True
 
     def push_views(self) -> None:
@@ -5051,7 +5751,7 @@ class Master:
             if lr.ls.get("active"):
                 on.setdefault(lr.ls["active"], lr)
             to = (lr.ls.get("pending") or {}).get("to")
-            if to:
+            if to and to != lr.ls.get("active"):      # not a re-login's hand-over
                 going.setdefault(to, lr)
         rows = []
         for acc in self.accounts:
@@ -5089,6 +5789,8 @@ class Master:
             else:
                 acct = "(unknown login)" if lr.online() else "—"
             to = (ls.get("pending") or {}).get("to")
+            if (ls.get("pending") or {}).get("renew"):
+                to = None                 # a re-login's hand-over: the same account
             acctc = (acct + a.yellow(f" → {to}"), len(acct) + 3 + len(to)) if to else (acct, len(acct))
             if lr.local:
                 link = (a.dim("this machine"), 12)
@@ -5211,6 +5913,13 @@ class Master:
             cells = [f"{n} {'EXPIRED' if t <= now() else fmt_dur(t - now())}" for t, n in lapsing]
             for i in range(0, len(cells), 3):
                 lines.append(a.yellow("  " + "  ·  ".join(cells[i:i + 3])))
+        for lr in self.lanes():
+            if lr.ls.get("relogin_lost") and lr.ls.get("relogin"):
+                name = lr.ls["relogin"]
+                lines += ["", a.red(f"⚠ {lr.host}: cannot tell whether {name} took its new login "
+                                    f"(the hand-over was interrupted)"),
+                          a.yellow(f"  nothing is sent to it or filed from it meanwhile — run "
+                                   f"`ccroll add` for {name} again")]
         if viewer.notice:
             lines += ["", a.yellow(viewer.notice)]
         events = self.state.get("events", [])[-(6 if fleet else 4):]
@@ -5251,6 +5960,7 @@ class Master:
                 self.poll(lr)
         self.check_live()
         for lr in self.lanes():
+            self.maybe_renew(lr)
             if lr.want_rotate and self.lane_free(lr):
                 reason, lr.want_rotate = lr.want_rotate, None
                 self.manual_rotate(lr, reason)
@@ -5441,6 +6151,8 @@ class Client:
         self.cs = read_json(self.path) or {}
         self.cs.setdefault("held", None)       # the account the live file is, as far as we know
         self.cs.setdefault("returns", [])      # swap results not yet acknowledged
+        self.cs.setdefault("unsure", None)     # a swap begun, and whether it was written unknown
+        self.journal = os.path.join(cfg.root, ".ccroll", CLIENT_SWAP_FILE)
         self.machine = machine_id(self.cs)     # tells this machine from another of the same name
         self.fatal = False                     # the master refused this client: no retrying
         self.proc: subprocess.Popen | None = None
@@ -5472,9 +6184,40 @@ class Client:
         self.swapping: dict | None = None      # the swap between its write and its report
         self.swaps_waiting: list = []
         self.quitting = False
+        self.recover()
 
     def save(self) -> None:
         write_json_atomic(self.path, self.cs)
+
+    def recover(self) -> None:
+        """A swap the last run began and never reported (`client_swap_write`
+        wrote it down ahead): what became of it is read off the live file,
+        by tag.  The login it was writing is there — it was written: the
+        result the master is owed is rebuilt, with the tokens it replaced.
+        The tokens it set out to replace are there — it never was.  Neither
+        (the CLI refreshed, or someone logged in, while no client ran): this
+        machine cannot tell, and says exactly that in its hello (`unsure`),
+        so the master does not have to infer it."""
+        j = read_json(self.journal)
+        if not isinstance(j, dict):
+            return
+        live = oauth_of(read_json(self.cfg.live_path))
+        tag = login_tag(live)
+        if any(r.get("id") == j.get("id") for r in self.cs["returns"]):
+            pass                          # reported already; only the journal was left
+        elif tag and tag == j.get("login"):
+            left, old = j.get("from"), j.get("from_credentials")
+            self.cs["returns"].append({
+                "type": "swapped", "id": j.get("id"), "ok": True, "to": j.get("to"), "from": left,
+                "from_credentials": old if left and oauth_of(old) else None,
+                "identity_note": None, "reasserted": False, "recovered": True})
+            self.cs["held"] = j.get("to")
+            self.cs["held_refresh"], self.cs["held_access"] = live.get("refreshToken"), live.get("accessToken")
+        elif tag != j.get("was"):
+            self.cs["unsure"] = {"id": j.get("id"), "to": j.get("to")}
+        self.save()
+        with contextlib.suppress(OSError):
+            os.unlink(self.journal)
 
     # --- work off this thread ------------------------------------------------
     def submit(self, fn, *args, then) -> None:
@@ -5597,6 +6340,12 @@ class Client:
                    "holds": email or (self.cs.get("held") if unverified else None),
                    "unverified": unverified, "live": creds is not None,
                    "creds": creds if email else None, "returns": self.cs["returns"],
+                   # optional, for a master that knows it: swaps are written
+                   # down ahead here, so every one begun is in `returns`, under
+                   # way right now (`open`), or the one in doubt (`unsure`)
+                   "swaps": {"open": [x.get("id") for x in [self.swapping or {}] + self.swaps_waiting
+                                      if x.get("id")],
+                             "unsure": (self.cs.get("unsure") or {}).get("id")},
                    "signal": self.cfg.signal, "interval": self.cfg.interval,
                    "cols": size.columns, "rows": size.lines, "color": self.a.enabled,
                    "sessions": count_sessions(self.cfg.live_dir)})
@@ -5637,6 +6386,7 @@ class Client:
             self.linked, self.tries, self.problem, self.down_since = True, 0, None, None
             self.master = str(msg.get("master") or self.master)
             self.cs["returns"] = []           # the hello carried them; the master has them
+            self.cs["unsure"] = None
             self.remember_link()
             self.save()
             self.next_beat = 0.0
@@ -5693,9 +6443,10 @@ class Client:
             left = held
         elif live:
             name_token = live.get("accessToken")
-        self.swapping = {"to": to}
+        self.swapping = {"to": to, "id": msg.get("id")}
+        journal = {"path": self.journal, "id": msg.get("id"), "from": left}
         self.submit(client_swap_step, self.cfg, to, msg.get("credentials"), msg.get("identity"),
-                    name_token, then=lambda v, e: self.swap_written(msg, left, v, e))
+                    name_token, journal, then=lambda v, e: self.swap_written(msg, left, v, e))
 
     def swap_written(self, msg: dict, left: str | None, v, e) -> None:
         to = msg.get("to")
@@ -5703,6 +6454,8 @@ class Client:
             if not isinstance(e, (CcrollError, OSError)):
                 raise e
             self.notice = f"swap to {to} failed: {e}"
+            with contextlib.suppress(OSError):
+                os.unlink(self.journal)   # nothing was written: the live write is atomic
             self.swap_reported({"type": "swapped", "id": msg.get("id"), "ok": False, "error": str(e)})
             return
         old_creds, note, named = v
@@ -5726,10 +6479,14 @@ class Client:
         note2, again = v
         result = {"type": "swapped", "id": msg.get("id"), "ok": True, "to": msg.get("to"),
                   "from": left, "from_credentials": old_creds if left and oauth_of(old_creds) else None,
-                  "identity_note": note2 or note, "reasserted": again}
+                  "identity_note": note2 or note, "reasserted": again,
+                  # optional: what the re-check left live, for a master that asks
+                  "live": live_tag(self.cfg)}
         self.live_mtime = _mtime_ns(self.cfg.live_path)
         self.cs["returns"].append(result)
         self.save()
+        with contextlib.suppress(OSError):
+            os.unlink(self.journal)       # reported, or kept in `returns` until it is
         self.swap_reported(result)
 
     def swap_reported(self, result: dict) -> None:
@@ -6105,6 +6862,75 @@ def cmd_release(cfg: Cfg, a: Ansi, host: str, yes: bool) -> int:
     return 0
 
 
+def cmd_remove(cfg: Cfg, a: Ansi, name: str, purge: bool, yes: bool) -> int:
+    """Take an account out of the store: moved under <root>/.removed/ (or,
+    with `purge`, deleted).  The login itself is not revoked, and its signal
+    label is kept, so a re-added account comes back under the same one."""
+    acc = get_account(cfg, name)
+    name = acc.name
+    state = load_state(cfg)
+    if live_is(cfg, acc) or state.get("active") == name:
+        raise CcrollError(removal_blocker(name, "", local=True))
+    held = client_holdings(state).get(name)
+    if held:
+        raise CcrollError(removal_blocker(name, held))
+    verb = "delete" if purge else "remove"
+    print(a.yellow(f"⚠ {verb} {name} from the store ({acc.dir})"))
+    if purge:
+        print("  Its stored login is deleted; getting it back takes `ccroll add`.")
+    else:
+        print(f"  It is moved under {os.path.join(cfg.root, REMOVED_DIR)}/ and can be moved back.")
+    print("  The login is not revoked on the server.")
+    if not yes:
+        if not sys.stdin.isatty():
+            raise CcrollError("not a terminal to confirm on — pass --yes")
+        try:
+            ok = input(f"{verb.capitalize()} it? [y/N] ").strip().lower() in ("y", "yes")
+        except EOFError:
+            ok = False
+        if not ok:
+            print("nothing changed")
+            return 1
+    try:
+        s = unix_connect(master_sock_path(cfg))
+    except OSError:
+        s = None
+    if s is not None:                        # the running master owns the store: ask it
+        with s:
+            s.sendall(frame_msg({"type": "remove", "name": name}))
+            buf = b""
+            s.settimeout(10)
+            with contextlib.suppress(OSError):
+                while b"\n" not in buf:
+                    data = s.recv(65536)
+                    if not data:
+                        break
+                    buf += data
+        msgs, _ = _parse_lines(buf)
+        reply = msgs[0] if msgs else {"ok": False, "msg": "the master did not answer"}
+        if not reply.get("ok"):
+            print(a.red(f"✗ {reply.get('msg')}"))
+            return 1
+        dest = str(reply.get("dest"))
+    else:
+        state = load_state(cfg)            # afresh: the prompt may have waited a while
+        if state.get("active") == name or live_is(cfg, acc):
+            raise CcrollError(removal_blocker(name, "", local=True))
+        held = client_holdings(state).get(name)
+        if held:
+            raise CcrollError(removal_blocker(name, held))
+        dest = stash_account(cfg, name)
+        add_event(state, f"account removed: {name} (by command)")
+        save_state(cfg, state)
+    if purge:
+        shutil.rmtree(dest, ignore_errors=True)
+        print(a.green(f"✓ {name} deleted"))
+    else:
+        print(a.green(f"✓ {name} removed — moved to {dest}"))
+        print(a.dim(f"  restore with: mv {shlex.quote(dest)} {shlex.quote(os.path.join(cfg.root, name))}"))
+    return 0
+
+
 LOGIN_HELP = """\
 Claude Code will now open with a fresh, isolated profile.
   1. Complete the login it offers (choose the Claude subscription account).
@@ -6171,33 +6997,86 @@ def _record(cfg: Cfg, text: str, email: str | None = None, live: bool = False) -
     running master, which owns state.json and rewrites it from memory, else
     into a freshly read state.json.  Returns the master's objection, if it
     had one."""
-    try:
-        s = unix_connect(master_sock_path(cfg))
-    except OSError:
-        s = None
-    if s is not None:
-        with s:
-            s.sendall(frame_msg({"type": "note", "event": text, "email": email,
-                                 "live": email if live else None}))
-            buf = b""
-            s.settimeout(10)
-            with contextlib.suppress(OSError):
-                while b"\n" not in buf:
-                    data = s.recv(65536)
-                    if not data:
-                        break
-                    buf += data
-        msgs, _ = _parse_lines(buf)
-        if msgs and msgs[0].get("type") == "noted":
-            return None if msgs[0].get("ok") else str(msgs[0].get("msg"))
+    reply = _note_master(cfg, {"event": text, "email": email, "live": email if live else None})
+    if reply is not None:
+        return None if reply.get("ok") else str(reply.get("msg"))
     state = load_state(cfg)
     if email:
         state["emails"][email] = email
         if live:
             state["active"] = email
+            state["stray"] = None
+            settle_relogin(state)
+            mark_if_behind(cfg, state, email)
     add_event(state, text)
     save_state(cfg, state)
     return None
+
+
+def _note_master(cfg: Cfg, note: dict) -> dict | None:
+    """A note to the running master and its answer; None when no master
+    runs, or none that answered."""
+    try:
+        s = unix_connect(master_sock_path(cfg))
+    except OSError:
+        return None
+    with s:
+        buf = b""
+        s.settimeout(10)
+        with contextlib.suppress(OSError):
+            s.sendall(frame_msg(dict(note, type="note")))
+            while b"\n" not in buf:
+                data = s.recv(65536)
+                if not data:
+                    break
+                buf += data
+    msgs, _ = _parse_lines(buf)
+    return msgs[0] if msgs and msgs[0].get("type") == "noted" else None
+
+
+def file_login(cfg: Cfg, email: str, creds: dict, profile: str | None = None) -> tuple[list, str | None]:
+    """File a login `ccroll add` captured — a new login of an account the
+    store holds, or the first of one it does not, `profile` being the dir it
+    was logged in into: (lines about the hosts live on the account, a
+    warning).
+
+    A lane on that account runs an older login, and what it reports from now
+    on must not be filed over this one (`mark_relogin`) — true of an account
+    new to the store too, which a client may have been live on all along.
+    So a running master does the filing itself, in the turn it marks its
+    lanes, and says so by naming the account back; a master that does not —
+    an older ccroll still running — would let the next report replace the
+    login, and the warning says how to get out of that.  With no master, the
+    login is filed and the lanes marked in state.json, for the master's next
+    run."""
+    known = os.path.isfile(os.path.join(cfg.root, email, CRED_FILE))
+    key = "relogin" if known else "added"
+    text = (f"account re-logged in: {email}" if os.path.isdir(os.path.join(cfg.root, email))
+            else f"account added: {email}")
+    reply = _note_master(cfg, {"event": text, "email": email, key: email, "credentials": creds,
+                               "profile": None if known else profile})
+    if reply is not None and reply.get("ok") and reply.get(key) == email:
+        return [l for l in str(reply.get("msg") or "").split(" · ") if l], None
+    prior = stored_tag(cfg, email)
+    if known:
+        file_unissued(os.path.join(cfg.root, email, CRED_FILE), creds)
+    else:
+        place_login(cfg, email, creds, profile)
+    state = load_state(cfg)
+    state["emails"][email] = email
+    hosts = mark_relogin(state, email, login_tag(oauth_of(creds)), prior, live_tag(cfg))
+    if reply is None or not reply.get("ok"):
+        add_event(state, text)            # else the master logged it
+    save_state(cfg, state)
+    lines = [relogin_line(email, h or "", h is None, None) for h in hosts]
+    warn = None
+    if reply is not None or master_running(cfg):
+        why = ("it is an older ccroll" if reply is not None and reply.get("ok")
+               else str(reply.get("msg")) if reply is not None else "it did not answer")
+        warn = (f"the running master did not take the new login ({why}) — it was filed directly, and "
+                f"a host live on {email} may yet replace it with its older one: restart the master, "
+                f"then run `ccroll add` for {email} again")
+    return lines, warn
 
 
 def _keep_or_drop(tmp: str, a: Ansi) -> None:
@@ -6246,6 +7125,7 @@ def _register(cfg: Cfg, state: dict | None, email: str, creds: dict) -> None:
     os.makedirs(d, mode=0o700, exist_ok=True)
     path = os.path.join(d, CRED_FILE)
     with cred_lock(path):
+        issue_login(cfg, email)           # a login from a live file: in use
         write_json_atomic(path, creds)
     if state is not None:
         state["emails"][email] = email
@@ -6319,26 +7199,26 @@ def cmd_add(cfg: Cfg, a: Ansi) -> int:
                 _keep_or_drop(tmp, a)
             else:
                 dest = os.path.join(cfg.root, email)
-                if os.path.isdir(dest):
-                    _register(cfg, None, email, creds)
+                known = os.path.isfile(os.path.join(dest, CRED_FILE))
+                there = os.path.isdir(dest)   # known, or a dir left without a login
+                if not there and not NAME_RE.match(email):
+                    _keep_or_drop(tmp, a)
+                    raise CcrollError(f"account email {email!r} is not usable as a directory name")
+                lines, unkept = file_login(cfg, email, creds, tmp)
+                warn = None
+                if there:
                     # the temp profile is about to go: keep its identity, or the
                     # account can never be identity-synced on a swap
                     warn = store_identity(cfg, email, ident)
                     shutil.rmtree(tmp, ignore_errors=True)
-                    print(a.green(f"↻ {email} — credentials updated (account already existed)"))
-                    if warn:
-                        print(a.yellow(f"⚠ {warn}"))
-                    _record(cfg, f"account re-logged in: {email}", email)
-                else:
-                    if not NAME_RE.match(email):
-                        _keep_or_drop(tmp, a)
-                        raise CcrollError(f"account email {email!r} is not usable as a directory name")
-                    # the captured login, not whatever the profile holds now
-                    # (a /logout may have emptied it)
-                    write_json_atomic(os.path.join(tmp, CRED_FILE), creds)
-                    os.rename(tmp, dest)
-                    print(a.green(f"✓ {email} added"))
-                    _record(cfg, f"account added: {email}", email)
+                print(a.green(f"↻ {email} — new login stored (account already existed)" if known
+                              else f"↻ {email} — credentials updated (account already existed)" if there
+                              else f"✓ {email} added"))
+                for line in lines:
+                    print(a.dim(f"  {line}"))
+                for w in (unkept, warn):
+                    if w:
+                        print(a.yellow(f"⚠ {w}"))
         try:
             again = input("Add another account? [y/N] ").strip().lower()
         except EOFError:
@@ -6358,7 +7238,16 @@ def cmd_adopt(cfg: Cfg, a: Ansi) -> int:
     email = _email_of_creds(oauth)
     if not email:
         raise CcrollError("could not read the live account's email — check network and retry")
-    _register(cfg, None, email, live)
+    state = load_state(cfg)
+    behind = login_tag(oauth) != stored_tag(cfg, email)
+    if behind and state.get("relogin") == email:
+        raise CcrollError(f"the store holds a newer login of {email} than the live one (`ccroll add` "
+                          f"filed it) — the dashboard moves this machine onto it; nothing to adopt")
+    # a login `ccroll add` filed that has left the store for nobody: the live
+    # one is older, and is marked active without being filed over it
+    behind = behind and unissued(cfg, email)
+    if not behind:
+        _register(cfg, None, email, live)
     # the live config names the account that logged in, which after a swap is
     # not necessarily the one these credentials belong to — copy it only when
     # the two agree
@@ -6375,7 +7264,11 @@ def cmd_adopt(cfg: Cfg, a: Ansi) -> int:
     if objection:
         print(a.yellow(f"✓ live login saved as {email}, but not marked active: {objection}"))
         return 1
-    print(a.green(f"✓ live login saved as {email} and marked active"))
+    if behind:
+        print(a.green(f"✓ {email} marked active — the store holds a newer login of it (`ccroll add` "
+                      f"filed it), and the dashboard moves this machine onto that"))
+    else:
+        print(a.green(f"✓ live login saved as {email} and marked active"))
     if warn:
         print(a.yellow(f"⚠ {warn}"))
     return 0
@@ -6396,6 +7289,135 @@ def cmd_switch(cfg: Cfg, a: Ansi, name: str) -> int:
             msg = ev[1]
             if msg.startswith("identity "):
                 print(a.dim(f"  {msg}"))
+    return 0
+
+
+def _iso(t: float | None) -> str | None:
+    if not isinstance(t, (int, float)) or isinstance(t, bool):
+        return None
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _ms_to_s(ms) -> float | None:
+    return ms / 1000.0 if isinstance(ms, (int, float)) and not isinstance(ms, bool) else None
+
+
+def _reading_dict(u: "Usage | None") -> dict | None:
+    if u is None:
+        return None
+    out = {"fetched_at": _iso(u.fetched_at), "age_s": round(now() - u.fetched_at),
+           "error": u.error, "status": u.status}
+    for key in ("session", "weekly", "scoped"):
+        out[key] = {"pct": getattr(u, f"{key}_pct"), "resets_at": _iso(getattr(u, f"{key}_reset"))}
+    out["scoped"]["label"] = u.scoped_label
+    return out
+
+
+def account_details(cfg: Cfg, acc: Account, live_usage: "Usage | None" = None) -> dict:
+    """Everything ccroll keeps about one account, from the store and
+    state.json as they are on disk — nothing refreshed, nothing written."""
+    state = load_state(cfg)
+    creds = acc.read() or {}
+    oauth = creds.get("claudeAiOauth") if isinstance(creds.get("claudeAiOauth"), dict) else {}
+    access_exp, refresh_exp = _ms_to_s(oauth.get("expiresAt")), _ms_to_s(oauth.get("refreshTokenExpiresAt"))
+    t = now()
+    extra = {k: v for k, v in oauth.items()
+             if k not in ("accessToken", "refreshToken", "expiresAt", "refreshTokenExpiresAt",
+                          "scopes", "subscriptionType", "rateLimitTier")}
+    return {
+        "name": acc.name,
+        "store_dir": acc.dir,
+        "identity": stored_identity(cfg, acc.name),
+        "live_here": live_is(cfg, acc) or state.get("active") == acc.name,
+        "marked_active": state.get("active") == acc.name,
+        "held_by_client": client_holdings(state).get(acc.name),
+        "signal_label": (state.get("signal_labels") or {}).get(acc.name),
+        "subscription": oauth.get("subscriptionType"),
+        "rate_limit_tier": oauth.get("rateLimitTier"),
+        "scopes": oauth.get("scopes"),
+        "access_token": oauth.get("accessToken"),
+        "access_expires_at": _iso(access_exp),
+        "access_expires_in_s": None if access_exp is None else round(access_exp - t),
+        "refresh_token": oauth.get("refreshToken"),
+        "login_lapses_at": _iso(refresh_exp),
+        "login_lapses_in_s": None if refresh_exp is None else round(refresh_exp - t),
+        "other_credential_fields": extra or None,
+        "credentials_modified_at": _iso(_mtime(acc.cred_path)),
+        "last_good_reading": _reading_dict(reading_of((state.get("readings") or {}).get(acc.name))),
+        "live_reading": _reading_dict(live_usage),
+    }
+
+
+def _mtime(path: str) -> float | None:
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return None
+
+
+def cmd_show(cfg: Cfg, a: Ansi, name: str, as_json: bool, usage: bool) -> int:
+    acc = get_account(cfg, name)
+    live = None
+    if usage:
+        # the stored token as it is (never refreshed): the same path a
+        # client-held account is read through, so nothing rotates
+        live = usage_for(acc.cred_path, refresh=False, account=acc.name)
+    d = account_details(cfg, acc, live)
+    print(a.dim("⚠ the output below contains this account's tokens in full — treat it as a secret"),
+          file=sys.stderr)
+    if as_json:
+        print(json.dumps(d, indent=2))
+        return 0
+
+    def row(label: str, value) -> None:
+        print(f"  {label:<24} {value}")
+
+    def when(iso: str | None, left: int | None) -> str:
+        if iso is None:
+            return a.dim("—")
+        rel = f"in {fmt_dur(left)}" if left is not None and left > 0 else a.red("passed")
+        return f"{iso}  ({rel})"
+
+    print(a.bold(d["name"]))
+    row("store", d["store_dir"])
+    if d["held_by_client"]:
+        where = a.yellow(f"live on client {d['held_by_client']}")
+    elif d["live_here"]:
+        where = a.green("live on this machine")
+    else:
+        where = "not live anywhere"
+    row("status", where)
+    row("signal label", d["signal_label"] or a.dim("none yet (no swap has involved it)"))
+    ident = d["identity"] or {}
+    if ident:
+        print("  identity")
+        for k in sorted(ident):
+            row(f"  {k}", json.dumps(ident[k]) if isinstance(ident[k], (dict, list)) else ident[k])
+    else:
+        row("identity", a.dim("none stored (re-add with `ccroll add`)"))
+    row("subscription", d["subscription"] or a.dim("—"))
+    row("rate limit tier", d["rate_limit_tier"] or a.dim("—"))
+    row("scopes", " ".join(d["scopes"] or []) or a.dim("—"))
+    row("access token", d["access_token"] or a.dim("—"))
+    row("access expires", when(d["access_expires_at"], d["access_expires_in_s"]))
+    row("refresh token", d["refresh_token"] or a.dim("—"))
+    row("login lapses", when(d["login_lapses_at"], d["login_lapses_in_s"]))
+    for k, v in sorted((d["other_credential_fields"] or {}).items()):
+        row(k, json.dumps(v) if isinstance(v, (dict, list)) else v)
+    row("credentials saved", d["credentials_modified_at"] or a.dim("—"))
+    for label, r in (("last good reading", d["last_good_reading"]), ("live reading", d["live_reading"])):
+        if r is None:
+            if label == "last good reading":
+                row(label, a.dim("none kept"))
+            continue
+        row(label, f"{r['fetched_at']}  ({fmt_dur(r['age_s']).strip()} ago)"
+            + (a.red(f"  error: {r['error']}") if r["error"] else ""))
+        for key in ("session", "weekly", "scoped"):
+            w = r[key]
+            if w["pct"] is None:
+                continue
+            tag = f"{key} ({w['label']})" if key == "scoped" and w.get("label") else key
+            row(f"  {tag}", f"{w['pct']:g}%  resets {w['resets_at'] or '—'}")
     return 0
 
 
@@ -6495,6 +7517,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="do not write the account-switch feed at all")
     sp.add_argument("--sync-identity", action="store_true", help="also point Claude Code's displayed identity (the `oauthAccount` block in its global config) at the account swapped to, so /status stops naming the previous one; auth already follows the swap without this. Off by default: running sessions cache that config in memory, so the correction usually shows up only in newly started sessions, and a session that rewrites the file from memory undoes it")
     sub.add_parser("list", help="accounts and token expiries")
+    shp = sub.add_parser("show", help="everything ccroll keeps about one account, "
+                                      "its tokens in full (secret!)")
+    shp.add_argument("name", help="account email (a unique prefix is enough)")
+    shp.add_argument("--json", action="store_true", help="print the details as JSON")
+    shp.add_argument("--usage", action="store_true",
+                     help="also read its usage now, with the stored token as it is (never refreshed)")
     cp = sub.add_parser("client", help="let a ccroll master on another machine rotate this "
                                        "machine's live login (the master keeps the store)")
     cp.add_argument("--master", metavar="HOST",
@@ -6520,6 +7548,12 @@ def main(argv: list[str] | None = None) -> int:
     rp = sub.add_parser("release", help="free the account an offline client host holds")
     rp.add_argument("host", help="the client host, as the master's dashboard names it")
     rp.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    mp = sub.add_parser("remove", help="take an account out of the store (moved to "
+                                       "<root>/.removed/, or deleted with --purge)")
+    mp.add_argument("name", help="account email (a unique prefix is enough)")
+    mp.add_argument("--purge", action="store_true",
+                    help="delete the account's stored login instead of moving it aside")
+    mp.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
 
     args = p.parse_args(argv)
     a = Ansi(enabled=sys.stdout.isatty() and not args.no_color)
@@ -6539,12 +7573,16 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_switch(cfg, a, args.name)
         if cmd == "list":
             return cmd_list(cfg, a)
+        if cmd == "show":
+            return cmd_show(cfg, a, args.name, args.json, args.usage)
         if cmd == "client":
             return cmd_client(cfg, a, args.master, args.relay_cmd, args.name, args.forget)
         if cmd == "relay":
             return cmd_relay(cfg)
         if cmd == "release":
             return cmd_release(cfg, a, args.host, args.yes)
+        if cmd == "remove":
+            return cmd_remove(cfg, a, args.name, args.purge, args.yes)
         p.error(f"unknown command {cmd!r}")
     except CcrollError as e:
         print(a.red(f"error: {e}"), file=sys.stderr)
