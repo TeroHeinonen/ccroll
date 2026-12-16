@@ -82,6 +82,24 @@ ccroll
 
 That's it. Work normally in your Claude Code session(s). When the active account approaches a limit, ccroll swaps and your session continues on the next account.
 
+### Keep the master running in the background (optional)
+
+The dashboard in step 3 dies with the terminal it runs in. To keep the master running when that terminal or IDE closes, run it as a systemd user service inside its own tmux server. The unit is [`contrib/ccroll-master.service`](contrib/ccroll-master.service):
+
+```bash
+cp contrib/ccroll-master.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now ccroll-master   # starts now and at every login
+```
+
+It runs `~/.local/bin/ccroll` (the `ccroll` command, or a symlink to `ccroll.py`) in a detached tmux session named `ccroll` on a tmux server of its own, `-L ccroll`. Because of that separate server, a plain `tmux ls` or `tmux attach` does not see it. To open the dashboard:
+
+```bash
+tmux -L ccroll attach -t ccroll   # or ./ccroll-attach.sh
+```
+
+**Detach with Ctrl-b d.** `q` or Ctrl-C quits the master itself, and the unit does not restart it (`Restart=no`): start it again with `systemctl --user start ccroll-master`. `systemctl --user stop ccroll-master` sends the dashboard SIGTERM, so it exits cleanly, and waits for it. `systemctl --user status ccroll-master`, `tmux -L ccroll ls` and `python3 tools/health.py` check it without attaching.
+
 ## Commands
 
 | Command | What it does |

@@ -1,0 +1,22 @@
+# ccroll master as a systemd user service, running in its own tmux server.
+# Install:  cp contrib/ccroll-master.service ~/.config/systemd/user/
+#           systemctl --user daemon-reload && systemctl --user enable --now ccroll-master
+# Attach:   tmux -L ccroll attach -t ccroll   (or ./ccroll-attach.sh); detach with Ctrl-b d.
+[Unit]
+Description=ccroll master dashboard, in its own tmux (attach: tmux -L ccroll attach -t ccroll)
+# Its own unit, so the master outlives the terminal or IDE that started it, and an
+# OOM stop of another scope (an IDE's, with OOMPolicy=stop) cannot take it down.
+
+[Service]
+Type=forking
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory=%h
+ExecStart=/usr/bin/tmux -L ccroll new-session -d -s ccroll -x 200 -y 50 %h/.local/bin/ccroll
+# Graceful stop: SIGTERM only the dashboard (ccroll exits cleanly on it), then wait;
+# tmux exits by itself when its only pane closes. Leftovers get the default kill.
+ExecStop=/bin/sh -c 'p=$$(/usr/bin/tmux -L ccroll display-message -p -t ccroll "#{pane_pid}" 2>/dev/null); case "$$p" in ""|*[!0-9]*|0|1) exit 0;; esac; kill -TERM "$$p"; while kill -0 "$$p" 2>/dev/null; do sleep 0.2; done'
+TimeoutStopSec=60
+Restart=no
+
+[Install]
+WantedBy=default.target
