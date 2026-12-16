@@ -34,6 +34,7 @@ Usage:
     ccroll status                # one-shot table
     ccroll switch ops@x.com      # manual hot-swap now (a unique prefix works: `switch ops`)
     ccroll list                  # accounts and token expiries
+    ccroll reset-at ops 09:00    # its weekly windows really reset then (an extra reset by hand)
     ccroll client --master HOST  # on another machine: let HOST's ccroll rotate this one
     ccroll release HOST          # free the account an offline client host holds
 """
@@ -112,6 +113,8 @@ BURN_SETTLED_SPAN_S = 8 * 60    # shorter fits are shown dimmed as provisional
 BURN_MIN_RATE = 0.05            # %/h below this shows as idle
 USAGE_PCT_STEP = 1.0            # the usage endpoint reports whole percents: a swap cost
                                 # measured as 0 is below this step, not zero
+RESET_STEP_S = 60.0             # the usage endpoint rounds every resets_at to the minute:
+                                # a reset that moved by more is a different window
 SESSION_WINDOW_H = 5.0          # the 5-hour session window, for the fleet forecast
 WEEK_H = 168.0
 PRELOAD_KEEP = 5                # preload measurements kept for the median
@@ -143,6 +146,7 @@ MASTER_SOCK = "master.sock"         # under <root>/.ccroll
 CLIENT_STATE_FILE = "client.json"   # a client's own small state, under <root>/.ccroll
 CLIENT_SWAP_FILE = "client-swap.json"   # the swap a client is in the middle of, written ahead of it
 UNISSUED_FILE = ".ccroll-unissued"  # beside an account's credentials: `ccroll add` filed them, nobody was sent them
+OVERRIDES_FILE = "reset-overrides.json"  # under <root>/.ccroll: `ccroll reset-at`, read by the master
 CLIENT_CHROME_LINES = 4             # lines the client wraps around the frame it is sent
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}$")  # account emails
@@ -829,6 +833,8 @@ class Usage:
         self.projected_full = None  # when the projection has a window full: the moment it
                                     # filled, from which the account stops spending
         self.projected_conservative = False  # projected blind: +rounding, at the peak burn
+        self.override_from = None   # {weekly, scoped}: the API's reset, where `ccroll reset-at`
+                                    # moved it earlier (a view: never kept or persisted)
         self.fetched_at = now()
 
     def windows(self):
@@ -857,7 +863,9 @@ def burn_key(u: Usage, cfg: Cfg) -> str:
 
 def reading_blob(u: Usage) -> dict:
     """A good reading as state.json keeps it: the figures, resets and when
-    it was taken — everything a restart needs to go on projecting it."""
+    it was taken — everything a restart needs to go on projecting it.
+    Always the endpoint's own resets, never a `reset-at` view of them."""
+    u = api_view(u)
     return {f: getattr(u, f) for f in READING_FIELDS}
 
 
@@ -876,6 +884,175 @@ def reading_of(blob) -> "Usage | None":
     if u.session_pct is None and u.weekly_pct is None:
         return None
     return u
+
+
+# --- reset overrides (`ccroll reset-at`) -----------------------------------------
+# Every rotation rule is driven by each weekly window's reset time: the perish
+# rate ranks candidates by headroom over hours to the reset, and pre-emption
+# moves to the comfortable candidate whose governing reset comes first.  An
+# extra reset the usage API cannot see (one applied by hand) is therefore
+# fully described by one number: when the account's weekly windows really
+# reset.  The override is that number, laid over the endpoint's resets as a
+# view at the moment usages are decided on or displayed — never written into
+# a reading — so the existing rules drain the account first with no rule of
+# their own, and the endpoint governs again the moment the override is over.
+def overrides_path(cfg: Cfg) -> str:
+    return os.path.join(cfg.root, ".ccroll", OVERRIDES_FILE)
+
+
+_overrides_cache: dict = {}   # path -> ((mtime_ns, size), overrides)
+
+
+def _override_entry(v) -> dict | None:
+    """A well-formed override record, or None."""
+    def num(x):
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+    if not isinstance(v, dict) or not num(v.get("at")):
+        return None
+    return {"at": float(v["at"]),
+            "weekly_reset": float(v["weekly_reset"]) if num(v.get("weekly_reset")) else None,
+            "scoped_reset": float(v["scoped_reset"]) if num(v.get("scoped_reset")) else None,
+            "set_at": float(v["set_at"]) if num(v.get("set_at")) else None}
+
+
+def reset_overrides(cfg: Cfg) -> dict:
+    """account -> its override record, as `ccroll reset-at` last wrote them.
+    One stat per call, and a read only when the file changed, so the
+    dashboard's thread can ask every tick and a running master picks up a
+    change without a restart."""
+    path = overrides_path(cfg)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    sig = (st.st_mtime_ns, st.st_size)
+    hit = _overrides_cache.get(path)
+    if hit is not None and hit[0] == sig:
+        return hit[1]
+    blob = read_json(path)
+    out = {}
+    if isinstance(blob, dict):
+        for name, v in blob.items():
+            e = _override_entry(v)
+            if e is not None:
+                out[name] = e
+    _overrides_cache[path] = (sig, out)
+    return out
+
+
+def api_view(u: "Usage | None") -> "Usage | None":
+    """The reading as the endpoint served it: any override view undone."""
+    if u is None or not u.override_from:
+        return u
+    out = copy.copy(u)
+    for key, reset in u.override_from.items():
+        setattr(out, f"{key}_reset", reset)
+    out.override_from = None
+    return out
+
+
+def overridden_resets(ov: dict | None, u: "Usage | None", t: float | None = None) -> dict:
+    """{window: reset} for the weekly windows of `u` that `ov` brings
+    earlier right now.  An override counts only while its moment is still
+    ahead (judged now, never baked in, so once it passes the endpoint's
+    reading governs again), only on a window that was open when it was set,
+    and only while the endpoint still reports that same window: a reset more
+    than the endpoint's rounding later than the one it was set against is
+    the next week's, so the reset it stood for has happened."""
+    u = api_view(u)
+    if not ov or u is None or u.error:
+        return {}
+    t = now() if t is None else t
+    at = ov.get("at")
+    if not at or at <= t:
+        return {}
+    out = {}
+    for key in ("weekly", "scoped"):
+        base, api = ov.get(f"{key}_reset"), getattr(u, f"{key}_reset")
+        if base is None or not api or api > base + RESET_STEP_S:
+            continue
+        if at < api:
+            out[key] = at
+    return out
+
+
+def override_view(u: "Usage | None", ov: dict | None, t: float | None = None) -> "Usage | None":
+    """`u` with its weekly resets as the override says they really are
+    (the earlier of the endpoint's and the override's); `u` itself when the
+    override moves nothing.  The copy keeps the endpoint's resets in
+    `override_from`, so it is shown as an override and never kept as one."""
+    moved = overridden_resets(ov, u, t)
+    raw = api_view(u)
+    if not moved:
+        return raw
+    out = copy.copy(raw)
+    out.override_from = {key: getattr(raw, f"{key}_reset") for key in moved}
+    for key, at in moved.items():
+        setattr(out, f"{key}_reset", at)
+    return out
+
+
+def with_overrides(cfg: Cfg, usages: dict, t: float | None = None) -> dict:
+    """A usages dict as the rules decide on it: every account under its
+    `reset-at` override, if it has one in force (a new dict; readings
+    without one are the same objects)."""
+    ovs = reset_overrides(cfg)
+    if not ovs:
+        return dict(usages)
+    return {n: override_view(u, ovs.get(n), t) if n in ovs else u for n, u in usages.items()}
+
+
+def override_state(ov: dict, u: "Usage | None", t: float | None = None) -> str:
+    """How an override stands against a reading: active (it moves a reset),
+    expired (its moment has passed), stale (the endpoint reports a new
+    window: the reset it stood for has happened), no effect (the endpoint's
+    own reset is already as early), or unknown (no reading to judge by)."""
+    t = now() if t is None else t
+    if ov["at"] <= t:
+        return "expired"
+    u = api_view(u)
+    if u is None or u.error:
+        return "unknown"
+    if overridden_resets(ov, u, t):
+        return "active"
+    for key in ("weekly", "scoped"):
+        base, api = ov.get(f"{key}_reset"), getattr(u, f"{key}_reset")
+        if base is not None and (not api or api > base + RESET_STEP_S):
+            return "stale"
+    return "no effect"
+
+
+def parse_when(text: str, t: float | None = None) -> float:
+    """A moment as `ccroll reset-at` takes it, in local time: `HH:MM` (its
+    next occurrence), an ISO date-time (`2026-12-06 09:00`,
+    `2026-12-06T09:00`, an offset allowed), or relative (`+10h`, `+90m`,
+    `+1d2h30m`)."""
+    t = now() if t is None else t
+    s = " ".join((text or "").split())
+    if not s:
+        raise CcrollError("no time given")
+    m = re.fullmatch(r"\+((?:\d+(?:\.\d+)?[dhm])+)", s.replace(" ", ""))
+    if m:
+        secs = sum(float(n) * {"d": 86400, "h": 3600, "m": 60}[u]
+                   for n, u in re.findall(r"(\d+(?:\.\d+)?)([dhm])", m.group(1)))
+        if secs <= 0:
+            raise CcrollError(f"{text!r} is not in the future")
+        return t + secs
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", s)
+    if m:
+        h, mi = int(m.group(1)), int(m.group(2))
+        if h > 23 or mi > 59:
+            raise CcrollError(f"impossible clock time: {text!r}")
+        base = datetime.fromtimestamp(t)
+        when = base.replace(hour=h, minute=mi, second=0, microsecond=0)
+        if when.timestamp() <= t:
+            when = (base + timedelta(days=1)).replace(hour=h, minute=mi, second=0, microsecond=0)
+        return when.timestamp()
+    try:
+        return datetime.fromisoformat(s).timestamp()   # naive: local time
+    except ValueError:
+        raise CcrollError(f"cannot read {text!r} as a time: use HH:MM, "
+                          f"YYYY-MM-DD HH:MM or +10h / +90m")
 
 
 def fetch_usage(token: str) -> Usage:
@@ -2517,7 +2694,8 @@ def verified_parking(cfg: Cfg, usages: dict, active: str | None) -> str | None:
         fresh = usage_for(get_account(cfg, target).cred_path, account=target)
         if not fresh.error:
             usages[target] = fresh
-            if blocked_until(fresh, cfg, now() + cfg.lead) is not None:
+            seen = with_overrides(cfg, {target: fresh})[target]   # judged as the pool was
+            if blocked_until(seen, cfg, now() + cfg.lead) is not None:
                 return target
         skip.add(target)
 
@@ -3181,7 +3359,11 @@ def verified_target(cfg: Cfg, usages: dict, active: str | None,
     """pick_target, but with the choice confirmed against a fresh read before we
     commit to it.  Fleet data can be up to `--scan` seconds old, and an account
     may have been consumed elsewhere in that time; never swap onto one that is
-    already spent.  Rejected candidates stay rejected for this pass."""
+    already spent.  Rejected candidates stay rejected for this pass.
+
+    `usages` comes in as the rules see it (`with_overrides`); a fresh read
+    is judged the same way but kept in `usages` as the endpoint served it,
+    so what the dashboard adopts from it is a reading, never a view."""
     skip: set[str] = set()
     for _ in range(MAX_TARGET_TRIES):
         pool = {n: u for n, u in usages.items() if n not in skip}
@@ -3193,7 +3375,7 @@ def verified_target(cfg: Cfg, usages: dict, active: str | None,
             skip.add(target)          # unreadable now; try the next best
             continue
         usages[target] = fresh        # keep the dashboard honest either way
-        if not is_exhausted(fresh, cfg):
+        if not is_exhausted(with_overrides(cfg, {target: fresh})[target], cfg):
             return target
         skip.add(target)
     return None
@@ -3288,7 +3470,12 @@ def merged_view(usages: dict, last_good: dict, state=None,
 
 
 # --- rendering ------------------------------------------------------------------
-def _pct_cell(a: Ansi, pct, reset, estimated: bool = False):
+OVERRIDE_MARK = "*"                   # after a reset `ccroll reset-at` brought forward
+OVERRIDE_LEGEND = (f"{OVERRIDE_MARK} reset set by `ccroll reset-at` — earlier than the usage API "
+                   f"reports; rotation ranks the account by it")
+
+
+def _pct_cell(a: Ansi, pct, reset, estimated: bool = False, overridden: bool = False):
     """One utilisation cell: the figure ccroll acts on, then its reset.
 
     A window whose reset has passed shows the inferred 0% and `↺rolled`
@@ -3297,7 +3484,8 @@ def _pct_cell(a: Ansi, pct, reset, estimated: bool = False):
     from `↺—`, a window that was never opened and is genuinely idle.
     `estimated`: the figure is a cached reading projected at the measured
     burn through a read blackout, marked `≈` so it never passes for a
-    reading."""
+    reading.  `overridden`: the reset is a `ccroll reset-at` override,
+    marked with a trailing `*` (the table adds the legend)."""
     if pct is None:
         return a.dim("—"), 1
     if window_rolled(reset):
@@ -3306,6 +3494,8 @@ def _pct_cell(a: Ansi, pct, reset, estimated: bool = False):
                 max(len(plain), 4) + 2 + len(ROLLED_MARK))
     plain = ("≈" if estimated else "") + f"{pct:.0f}%"
     dur, dur_len = fmt_dur3(a, (reset - now()) if reset else None)
+    if overridden:
+        dur, dur_len = dur + a.yellow(OVERRIDE_MARK), dur_len + len(OVERRIDE_MARK)
     return sev_color(a, pct)(f"{plain:>4}") + a.dim(" ↺") + dur, max(len(plain), 4) + 2 + dur_len
 
 
@@ -3345,6 +3535,7 @@ def render_table(a: Ansi, rows: list, scoped_label: str) -> list[str]:
     if hosts:
         headers.insert(2, "Host")
     cells = [[(a.bold(h), len(h)) for h in headers]]
+    marked = False
     for row_in in rows:
         name, u, active = row_in[:3]
         host = row_in[3] if len(row_in) > 3 else ("", 0)
@@ -3362,9 +3553,11 @@ def render_table(a: Ansi, rows: list, scoped_label: str) -> list[str]:
             # unlike `↺—`, a session window that is there but not opened
             sess = ((a.dim("none"), 4) if has_reading(u) and u.session_pct is None
                     else _pct_cell(a, u.session_pct, u.session_reset, est("session")))
+            moved = u.override_from or {}
+            marked = marked or bool(moved)
             row = [mark, label, sess,
-                   _pct_cell(a, u.weekly_pct, u.weekly_reset, est("weekly")),
-                   _pct_cell(a, u.scoped_pct, u.scoped_reset, est("scoped")),
+                   _pct_cell(a, u.weekly_pct, u.weekly_reset, est("weekly"), "weekly" in moved),
+                   _pct_cell(a, u.scoped_pct, u.scoped_reset, est("scoped"), "scoped" in moved),
                    _status_cell(a, u)]
         if hosts:
             row.insert(2, host)
@@ -3376,6 +3569,8 @@ def render_table(a: Ansi, rows: list, scoped_label: str) -> list[str]:
         lines.append(line.rstrip())
         if i == 0:
             lines.append(a.dim("  ".join("─" * w for w in widths)))
+    if marked:
+        lines.append(a.dim(OVERRIDE_LEGEND))
     return lines
 
 
@@ -3428,6 +3623,10 @@ def render_burn(a: Ansi, state: dict, name: str, u: Usage | None, scoped_label: 
             note = a.dim("(this host's burn before the swap, until a fit of its own)")
         elif rate is not None and fit_rate is not None and rate > max(fit_rate, BURN_MIN_RATE) * 1.2:
             note = a.dim(f"(fit {fit_rate:.1f}%/h)")
+        moved = (u.override_from or {}).get(key)
+        if moved and not rolled:
+            note = " ".join(x for x in (note, a.dim(f"(reset{OVERRIDE_MARK} set by `ccroll reset-at`; "
+                                                   f"the API says {fmt_dur(moved - now())})")) if x)
         tail = "  ".join(x for x in (verdict, note) if x)
         lines.append(f"  {label:<14}" + "  ·  ".join(parts) + ("  " + tail if tail else ""))
     if u.projected_from and u.stale_note:
@@ -3820,6 +4019,7 @@ def cmd_status(cfg: Cfg, a: Ansi) -> int:
         latest = load_state(cfg)
         record_samples(latest, usages)
         save_state(cfg, latest)
+    usages = with_overrides(cfg, usages)  # judged and shown as the master would
     label = scoped_label_of(usages)
     print(a.bold(f"ccroll {CCROLL_VERSION} · {len(accounts)} account(s) · {datetime.now().strftime('%Y-%m-%d %H:%M %Z')}"))
     print()
@@ -4408,14 +4608,24 @@ class Master:
 
     def pool(self, lr: LaneRt) -> dict:
         """The usages this lane rotates within: every account but those the
-        other lanes are on."""
+        other lanes are on, each as the rules decide on it (`seen`)."""
         others = self.holdings(lr)
-        return {n: u for n, u in self.usages.items() if n not in others}
+        return self.seen({n: u for n, u in self.usages.items() if n not in others})
+
+    def seen(self, usages: dict) -> dict:
+        """Readings as every decision and the dashboard take them: under
+        the `ccroll reset-at` overrides in force now.  `self.usages` and
+        `self.last_good` hold what the endpoint served, and are what is
+        kept; this is the one view laid over them (a stat of the overrides
+        file, and a read only when it changed)."""
+        return with_overrides(self.cfg, usages)
 
     def adopt_reads(self, pool: dict) -> None:
         """Fresh reads a rotation made against a pool keep the dashboard
-        honest — each only where it is newer than what has landed since."""
+        honest — each only where it is newer than what has landed since.
+        A pool's `reset-at` view is never a fresh read, and is never kept."""
         for n, u in pool.items():
+            u = api_view(u)
             cur = self.usages.get(n)
             if n in self.usages and u is not None and u is not cur and not u.error \
                     and (cur is None or u.fetched_at > cur.fetched_at):
@@ -4473,6 +4683,7 @@ class Master:
         """Keep each account's newest good reading — in memory for the
         blackout rules, and in state.json for the next run (`seed`)."""
         for name, u in fresh.items():
+            u = api_view(u)
             if has_reading(u):
                 self.last_good[name] = u
                 if name != LIVE_PSEUDO:
@@ -4483,6 +4694,7 @@ class Master:
         and its current one: a reading exists from the swap moment on, and
         if every poll after the swap fails, that is what rotation projects
         (at the lane's burn until the account has a fit of its own)."""
+        snapshot = api_view(snapshot)
         if not has_reading(snapshot):
             return
         cur = self.last_good.get(target)
@@ -4651,7 +4863,7 @@ class Master:
         if not win:
             return None
         start, end = win
-        until = blocked_until(self.usages.get(active), cfg)
+        until = blocked_until(self.seen({active: self.usages.get(active)})[active], cfg)
         pool = self.pool(lr)
         if self.hold_window(lr):
             if until is None:
@@ -4694,7 +4906,7 @@ class Master:
                     then=lambda v, e: self.on_parking(lr, active, start, end, v, e))
 
     def no_parking(self, lr: LaneRt, active: str) -> None:
-        taken = parking_target(self.usages, self.cfg, active)
+        taken = parking_target(self.seen(self.usages), self.cfg, active)
         why = (f"every refusing account is held by another host ({taken} by "
                f"{self.holdings(lr).get(taken)})" if taken and taken in self.holdings(lr)
                else "no account is refusing requests")
@@ -4757,7 +4969,8 @@ class Master:
         # account is now, and this runs every tick, so the swap fires at the
         # predicted moment rather than at whichever poll happens to land
         # after it — and the announcement is made from the same figures.
-        u_act, why = judge_rotation(ls, active, self.usages.get(active), self.last_good, lr.cfg,
+        u_act, why = judge_rotation(ls, active, self.seen({active: self.usages.get(active)})[active],
+                                    self.seen(self.last_good), lr.cfg,
                                     polling=lr.polling is not None)
         hold = self.hold_window(lr)
         self.announce(lr, active, u_act, hold)
@@ -4855,9 +5068,10 @@ class Master:
         if fresh.error or not self.still(lr, active, auto=True) or target in self.taken(lr):
             return                        # unreadable, or the fleet moved meanwhile
         self.adopt_reads({target: fresh})
-        if is_exhausted(fresh, cfg) or not comfortable(fresh, cfg, preload_estimate(ls)):
+        seen = self.seen({target: fresh})[target]    # judged as the choice was made
+        if is_exhausted(seen, cfg) or not comfortable(seen, cfg, preload_estimate(ls)):
             return
-        pool = dict(self.pool(lr), **{target: fresh})
+        pool = dict(self.pool(lr), **{target: seen})
         if preempt_target(cfg, ls, pool, active) != choice:
             return                        # the fresh read changed the picture
         self.swap(lr, target, why, fresh, preemptive=True, verb="moved early to")
@@ -5870,7 +6084,8 @@ class Master:
                      else f"this host: {viewer.host}  ·  master {self.host}")
             role = a.cyan(where) + a.dim(f"  ·  {linked} of {len(self.remote)} client hosts linked")
         lines = [head, role]
-        view = merged_view(self.usages, self.last_good, [lr.ls for lr in self.lanes()],
+        usages = self.seen(self.usages)
+        view = merged_view(usages, self.seen(self.last_good), [lr.ls for lr in self.lanes()],
                            self.cfg.interval,
                            {lr.ls.get("active") for lr in self.lanes() if lr.polling is not None})
         for name, u in self.seed_view.items():
@@ -5890,7 +6105,7 @@ class Master:
         burning = [(s, nm) for s, nm in burning if nm and view.get(nm) and not view[nm].error]
         if burning:
             fc = combine_forecasts([fleet_forecast(s, nm, view[nm], cfg, n) for s, nm in burning])
-            lines += [""] + render_fleet_fc(a, fc, cfg, n, label, usages=self.usages,
+            lines += [""] + render_fleet_fc(a, fc, cfg, n, label, usages=usages,
                                             lanes=len(burning))
         hold = self.hold_window(viewer)
         if hold and active:
@@ -7324,6 +7539,8 @@ def account_details(cfg: Cfg, acc: Account, live_usage: "Usage | None" = None) -
     extra = {k: v for k, v in oauth.items()
              if k not in ("accessToken", "refreshToken", "expiresAt", "refreshTokenExpiresAt",
                           "scopes", "subscriptionType", "rateLimitTier")}
+    kept = reading_of((state.get("readings") or {}).get(acc.name))
+    judge = live_usage if has_reading(live_usage) else kept
     return {
         "name": acc.name,
         "store_dir": acc.dir,
@@ -7343,8 +7560,11 @@ def account_details(cfg: Cfg, acc: Account, live_usage: "Usage | None" = None) -
         "login_lapses_in_s": None if refresh_exp is None else round(refresh_exp - t),
         "other_credential_fields": extra or None,
         "credentials_modified_at": _iso(_mtime(acc.cred_path)),
-        "last_good_reading": _reading_dict(reading_of((state.get("readings") or {}).get(acc.name))),
+        "last_good_reading": _reading_dict(kept),
         "live_reading": _reading_dict(live_usage),
+        "reset_override": override_details(
+            reset_overrides(cfg).get(acc.name), judge,
+            None if judge is None else ("live reading" if judge is live_usage else "last good reading")),
     }
 
 
@@ -7418,6 +7638,118 @@ def cmd_show(cfg: Cfg, a: Ansi, name: str, as_json: bool, usage: bool) -> int:
                 continue
             tag = f"{key} ({w['label']})" if key == "scoped" and w.get("label") else key
             row(f"  {tag}", f"{w['pct']:g}%  resets {w['resets_at'] or '—'}")
+    ov = reset_overrides(cfg).get(d["name"])
+    if ov is not None:
+        o = d["reset_override"]
+        row("reset override", override_text(a, ov, o["state"])
+            + (a.dim(f"  (judged by the {o['judged_by']})") if o["judged_by"] else ""))
+    return 0
+
+
+def _local(t: float) -> str:
+    return datetime.fromtimestamp(t).astimezone().strftime("%Y-%m-%d %H:%M %Z")
+
+
+def override_details(ov: dict | None, u: "Usage | None", judged_by: str | None) -> dict | None:
+    """An override as `show` and `reset-at` report it, judged against `u`."""
+    if not ov:
+        return None
+    t = now()
+    return {"at": _iso(ov["at"]), "in_s": round(ov["at"] - t),
+            "set_at": _iso(ov.get("set_at")),
+            "api_weekly_reset": _iso(ov.get("weekly_reset")),
+            "api_scoped_reset": _iso(ov.get("scoped_reset")),
+            "state": override_state(ov, u, t), "judged_by": judged_by}
+
+
+def override_text(a: Ansi, ov: dict, state: str) -> str:
+    """One line: when, how it stands, and the resets it was set against."""
+    colour = {"active": a.green, "expired": a.dim, "stale": a.yellow}.get(state, lambda x: x)
+    left = ov["at"] - now()
+    when = f"{_local(ov['at'])} ({'in ' + fmt_dur(left) if left > 0 else 'passed'})"
+    api = [f"{label} {_local(ov[f'{key}_reset'])}" for key, label in
+           (("weekly", "weekly·all"), ("scoped", "per-model")) if ov.get(f"{key}_reset")]
+    return (f"{when}  {colour(state)}"
+            + (a.dim(f"  · set against the API's reset: {', '.join(api)}") if api else ""))
+
+
+def _override_reading(cfg: Cfg, acc: Account) -> Usage:
+    """The reading to set an override against: the account's last good
+    reading as the store keeps it, or, when there is none or none of its
+    weekly resets is still ahead, a read now with the stored token as it is
+    (never refreshed, as `show --usage` does)."""
+    u = reading_of((load_state(cfg).get("readings") or {}).get(acc.name))
+    t = now()
+    if u is not None and any(r and r > t for r in (u.weekly_reset, u.scoped_reset)):
+        return u
+    live = usage_for(acc.cred_path, refresh=False, account=acc.name)
+    if live.error or not has_reading(live):
+        raise CcrollError(f"no current usage reading for {acc.name}, and reading it now failed: "
+                          f"{live.error or 'no limit data'}")
+    return live
+
+
+def _edit_overrides(cfg: Cfg, edit) -> None:
+    """Read-modify-write of the overrides file, under a lock (flock on its
+    directory), replaced atomically: a running master's next stat sees it."""
+    path = overrides_path(cfg)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with cred_lock(path):
+        blob = read_json(path)
+        blob = blob if isinstance(blob, dict) else {}
+        edit(blob)
+        write_json_atomic(path, blob)
+
+
+def cmd_reset_at(cfg: Cfg, a: Ansi, name: str, when: list, clear: bool) -> int:
+    """`ccroll reset-at <email> [WHEN | --clear]`: tell ccroll an account's
+    weekly windows really reset at WHEN — an extra reset the usage API
+    cannot see.  It is only a reset time: the rules that drain the soonest
+    reset first do the rest."""
+    acc = get_account(cfg, name)
+    ov = reset_overrides(cfg).get(acc.name)
+    if clear:
+        if when:
+            raise CcrollError("give a time or --clear, not both")
+        if ov is None:
+            print(a.dim(f"{acc.name} has no reset override"))
+            return 0
+        _edit_overrides(cfg, lambda blob: blob.pop(acc.name, None))
+        print(a.green(f"✓ {acc.name}: reset override cleared — its weekly windows go by the usage API again"))
+        return 0
+    if not when:
+        if ov is None:
+            print(f"{acc.name}: no reset override (set one with `ccroll reset-at {acc.name} HH:MM`)")
+            return 0
+        u = reading_of((load_state(cfg).get("readings") or {}).get(acc.name))
+        print(f"{acc.name}: weekly windows reset at " + override_text(a, ov, override_state(ov, u)))
+        return 0
+    t = now()
+    at = parse_when(" ".join(when), t)
+    if at <= t:
+        raise CcrollError(f"{_local(at)} is in the past")
+    u = _override_reading(cfg, acc)
+    open_ = {key: getattr(u, f"{key}_reset") for key in ("weekly", "scoped")
+             if getattr(u, f"{key}_reset") and getattr(u, f"{key}_reset") > t}
+    if not open_:
+        raise CcrollError(f"no weekly window is open on {acc.name} (the usage API reports no reset "
+                          f"pending): there is no reset to bring forward")
+    moved = [key for key, reset in open_.items() if at < reset]
+    if not moved:
+        raise CcrollError(f"{_local(at)} is not earlier than the usage API's own reset "
+                          f"({_local(min(open_.values()))}): an override can only bring a reset forward")
+    rec = {"at": at, "weekly_reset": open_.get("weekly"), "scoped_reset": open_.get("scoped"),
+           "set_at": t}
+    _edit_overrides(cfg, lambda blob: blob.__setitem__(acc.name, rec))
+    print(a.green(f"✓ {acc.name}: weekly windows reset at {_local(at)} (in {fmt_dur(at - t)})"))
+    label = (u.scoped_label or "per-model").lower()
+    for key in ("weekly", "scoped"):
+        if key in open_:
+            what = "weekly·all" if key == "weekly" else f"weekly·{label}"
+            how = "brought forward" if key in moved else a.yellow("unchanged (the API's reset is sooner)")
+            print(a.dim(f"  {what:<16} the API says {_local(open_[key])} — ") + how)
+    print(a.dim("  rotation ranks the account by this reset while it is ahead and the API still reports "
+                "the same window; a running master picks it up on its next tick"))
     return 0
 
 
@@ -7523,6 +7855,13 @@ def main(argv: list[str] | None = None) -> int:
     shp.add_argument("--json", action="store_true", help="print the details as JSON")
     shp.add_argument("--usage", action="store_true",
                      help="also read its usage now, with the stored token as it is (never refreshed)")
+    rap = sub.add_parser("reset-at", help="tell ccroll an account's weekly windows really reset "
+                                          "at a time the usage API cannot see (a reset by hand)")
+    rap.add_argument("name", help="account email (a unique prefix is enough)")
+    rap.add_argument("when", nargs="*", metavar="WHEN",
+                     help="local time: HH:MM (its next occurrence), YYYY-MM-DD HH:MM, or +10h / +90m; "
+                          "none prints the current override")
+    rap.add_argument("--clear", action="store_true", help="remove the account's override")
     cp = sub.add_parser("client", help="let a ccroll master on another machine rotate this "
                                        "machine's live login (the master keeps the store)")
     cp.add_argument("--master", metavar="HOST",
@@ -7575,6 +7914,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_list(cfg, a)
         if cmd == "show":
             return cmd_show(cfg, a, args.name, args.json, args.usage)
+        if cmd == "reset-at":
+            return cmd_reset_at(cfg, a, args.name, args.when, args.clear)
         if cmd == "client":
             return cmd_client(cfg, a, args.master, args.relay_cmd, args.name, args.forget)
         if cmd == "relay":
