@@ -98,7 +98,7 @@ It runs `~/.local/bin/ccroll` (the `ccroll` command, or a symlink to `ccroll.py`
 tmux -L ccroll attach -t ccroll   # or ./ccroll-attach.sh
 ```
 
-**Detach with Ctrl-b d.** `q` or Ctrl-C quits the master itself, and the unit does not restart it (`Restart=no`): start it again with `systemctl --user start ccroll-master`. `systemctl --user stop ccroll-master` sends the dashboard SIGTERM, so it exits cleanly, and waits for it. `systemctl --user status ccroll-master`, `tmux -L ccroll ls` and `python3 tools/health.py` check it without attaching.
+**Detach with Ctrl-b d.** `q` or Ctrl-C quits the master itself, and the unit does not restart it (`Restart=no`): start it again with `systemctl --user start ccroll-master`. To restart it, run `./restart-tmux-ccroll.sh` (`-a` attaches afterwards), which runs `systemctl --user restart ccroll-master`; linked clients relink on their own and keep their accounts meanwhile. `systemctl --user stop ccroll-master` sends the dashboard SIGTERM, so it exits cleanly, and waits for it. `systemctl --user status ccroll-master`, `tmux -L ccroll ls` and `python3 tools/health.py` check it without attaching.
 
 ## Commands
 
