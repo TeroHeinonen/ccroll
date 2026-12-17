@@ -17,4 +17,4 @@ tmux -L ccroll ls
 if [ "$1" = "-a" ]; then
     exec tmux -L ccroll attach -t ccroll
 fi
-echo "attach: tmux -L ccroll attach -t ccroll   (or ./ccroll-attach.sh)"
+echo "attach: tmux -L ccroll attach -t ccroll   (or ./ccroll-attach-tmux.sh)"

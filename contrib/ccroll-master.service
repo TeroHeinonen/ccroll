@@ -1,7 +1,7 @@
 # ccroll master as a systemd user service, running in its own tmux server.
-# Install:  cp contrib/ccroll-master.service ~/.config/systemd/user/
-#           systemctl --user daemon-reload && systemctl --user enable --now ccroll-master
-# Attach:   tmux -L ccroll attach -t ccroll   (or ./ccroll-attach.sh); detach with Ctrl-b d.
+# Install:  ./install-tmux-ccroll.sh   (or by hand: cp contrib/ccroll-master.service ~/.config/systemd/user/
+#           systemctl --user daemon-reload && systemctl --user enable --now ccroll-master)
+# Attach:   tmux -L ccroll attach -t ccroll   (or ./ccroll-attach-tmux.sh); detach with Ctrl-b d.
 [Unit]
 Description=ccroll master dashboard, in its own tmux (attach: tmux -L ccroll attach -t ccroll)
 # Its own unit, so the master outlives the terminal or IDE that started it, and an
