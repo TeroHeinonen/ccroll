@@ -1272,6 +1272,7 @@ def load_state(cfg: Cfg) -> dict:
     for key in RELOGIN_KEYS:                  # … and what is known of that (see `mark_relogin`)
         state.setdefault(key, None)
     state.setdefault("stray", None)           # a live login here that is no account of the store
+    state.setdefault("starved", None)         # {since, account}: rotation found nowhere to go
     return state
 
 
@@ -1318,7 +1319,7 @@ def new_lane_data() -> dict:
             "touch_pending": False, "preload": [], "signal_crossed": [],
             "peak_hold": None, "peak_released": None, "pending": None,
             "bare": False, "offline_since": None, "signal": True, "lane_burn": None,
-            "stray": None, **dict.fromkeys(RELOGIN_KEYS)}
+            "stray": None, "starved": None, **dict.fromkeys(RELOGIN_KEYS)}
 
 
 class Lane:
@@ -2012,7 +2013,8 @@ def preload_cost(preload: dict | None, cfg: Cfg) -> float | None:
 
 
 # --- fleet forecast -------------------------------------------------------------
-def fleet_forecast(state: dict, name: str, u: Usage, cfg: Cfg, n_accounts: int) -> dict | None:
+def fleet_forecast(state: dict, name: str, u: Usage, cfg: Cfg, n_accounts: int,
+                   fits: dict | None = None, demand_note: str | None = None) -> dict | None:
     """Constant-load projection for the whole fleet: if the active account's
     current burn carried on around the clock, what share of the fleet's
     weekly capacity would it consume, handover overhead included.  This is
@@ -2029,12 +2031,13 @@ def fleet_forecast(state: dict, name: str, u: Usage, cfg: Cfg, n_accounts: int) 
     follow from the cycle between swaps: (session threshold − session
     preload) / session burn, unless that outlasts the 5-hour window — then
     the session resets first and the cycle is set by the governing weekly
-    window instead."""
-    fits = {}
-    for key in ("session", "weekly", "scoped"):
-        f = burn_fit(burn_series(state, name, key))
-        if f is not None:
-            fits[key] = f
+    window instead.
+
+    `fits` ({key: (rate, span)}) replaces the account's own fits: a lane the
+    fleet has run dry for is forecast at the burn it measured before it was
+    held (`lane_demand`), and `demand_note` says so in the block."""
+    if fits is None:
+        fits = lane_fits(state, name)
     if not fits:
         return None
     provisional = any(span < BURN_SETTLED_SPAN_S for _, span in fits.values())
@@ -2082,7 +2085,76 @@ def fleet_forecast(state: dict, name: str, u: Usage, cfg: Cfg, n_accounts: int) 
         share = g["handover"] / (g["work"] + g["handover"])
     return {"windows": windows, "cycle_h": cycle_h, "cycle_kind": kind,
             "swaps_per_day": swaps_wk / 7, "handover_share": share,
-            "preload_measured": measured, "provisional": provisional, "accounts": n_accounts}
+            "preload_measured": measured, "provisional": provisional, "accounts": n_accounts,
+            "demand_notes": [demand_note] if demand_note else []}
+
+
+def lane_fits(state: dict, name: str, until: float | None = None) -> dict:
+    """{key: (rate %/h, span s)}: the plain least-squares fit of each window
+    of `name`, over the samples up to `until` when given."""
+    fits = {}
+    for key in ("session", "weekly", "scoped"):
+        series = burn_series(state, name, key)
+        if until is not None:
+            series = [p for p in series if p[0] <= until]
+        f = burn_fit(series)
+        if f is not None:
+            fits[key] = f
+    return fits
+
+
+def refusing_since(state: dict, name: str) -> float | None:
+    """When `name` started refusing requests, from its own samples: the first
+    sample of the trailing run in which some window reads full (FULL_PCT),
+    earliest across the windows still full in their newest sample.  None
+    while no window's newest sample is full."""
+    since = None
+    for key in ("session", "weekly", "scoped"):
+        series = burn_series(state, name, key)
+        if not series or series[-1][1] < FULL_PCT:
+            continue
+        i = len(series) - 1
+        while i > 0 and series[i - 1][1] >= FULL_PCT:
+            i -= 1
+        since = series[i][0] if since is None else min(since, series[i][0])
+    return since
+
+
+def lane_starved(ls, view: dict, cfg: Cfg) -> dict | None:
+    """The lane's record of the fleet having run dry for it, while that is
+    still so: rotation found no account in its pool with headroom
+    (`Master.on_target`, which writes `ls["starved"]` = {since, account}),
+    the lane is still on that account (or, given none, still has none), and
+    that account is still spent.  A record that no longer holds — the lane
+    moved, or its account's window reset — is ignored however old it is."""
+    rec = ls.get("starved")
+    if not isinstance(rec, dict) or rec.get("account") != ls.get("active"):
+        return None
+    acct = rec.get("account")
+    if acct is not None and not is_exhausted(view.get(acct), cfg):
+        return None
+    return rec
+
+
+def lane_demand(state, name: str) -> tuple[dict, str | None]:
+    """What a lane the fleet has run dry for would burn, and how that figure
+    was got.  Its live fit is censored — an account refusing requests burns
+    nothing, so the 45-minute fit decays toward zero while the demand has
+    not gone anywhere.  Taken instead, in order: the fit over the samples up
+    to the moment the account started refusing (`refusing_since`), the burn
+    the lane measured on the account before (`record_lane_burn`), or, with
+    neither, the censored fit itself, flagged as a lower bound."""
+    since = refusing_since(state, name)
+    if since is None:
+        return lane_fits(state, name), None          # still serving: the fit is real burn
+    fits = lane_fits(state, name, until=since)
+    if fits:
+        return fits, f"burn before {name} began refusing at {fmt_clock(since)[:5]}"
+    kept = {k: lane_burn(state, k) for k in ("session", "weekly", "scoped")}
+    kept = {k: (r, BURN_SETTLED_SPAN_S) for k, r in kept.items() if r is not None}
+    if kept:
+        return kept, "burn measured on its previous account"
+    return lane_fits(state, name), "censored — its account refuses requests, so this is a lower bound"
 
 
 def combine_forecasts(fcs: list) -> dict | None:
@@ -2117,76 +2189,121 @@ def combine_forecasts(fcs: list) -> dict | None:
     return {"windows": windows, "cycle_h": cycle_h, "cycle_kind": kind,
             "swaps_per_day": sum(f["swaps_per_day"] for f in fcs), "handover_share": share,
             "preload_measured": measured, "provisional": any(f["provisional"] for f in fcs),
-            "accounts": fcs[0]["accounts"], "lanes": len(fcs)}
+            "accounts": fcs[0]["accounts"], "lanes": len(fcs),
+            "demand_notes": [n for f in fcs for n in f.get("demand_notes", [])]}
 
 
-def fleet_runway(fc: dict, usages: dict, cfg: Cfg, t: float | None = None) -> dict | None:
+def fleet_runway(fc: dict, usages: dict, cfg: Cfg, t: float | None = None,
+                 starved: "list | None" = None) -> dict | None:
     """How long the current burn can go on before the whole fleet is spent:
     the complement of the forecast's rate comparison.  The forecast says
     whether this level of parallelism fits the accounts in steady state;
     the runway says how many hours of it are left right now.
 
-    Per weekly window the demand rate is the forecast's own work plus
-    handover, per hour, so the two lines always agree.  Supply starts as
-    the headroom that exists now — every readable account's threshold minus
-    its effective utilisation, so a rolled-over or unopened window counts
-    in full — and grows at each known reset, in time order, by the share
-    that account had used: if the demand has not drained the supply by the
-    time a reset arrives, that account refreshes and the count goes on;
-    the first reset the demand beats is where the fleet runs dry.  Beyond
-    the last known reset nothing more is known, so a runway that outlasts
-    it is reported as "beyond" that horizon rather than as a number; and
-    when the steady-state load is at or under 100% the fleet replenishes
-    faster than it drains, which is "sustained".
+    The demand is the forecast's own work plus handover per hour on each
+    weekly window (r_k), so the two lines always agree.  The windows are
+    not separate stocks: an account is retired the moment ANY of its
+    windows reaches its threshold, so headroom on one window is only usable
+    alongside headroom on the other.  An account with headroom h_k on each
+    window carries the burn for T = min_k(h_k / r_k) hours and supplies
+    r_k·T on window k; the rest of its headroom is stranded (an account at
+    98% weekly·all with an empty Fable window supplies no Fable at all).  A
+    window with no burn imposes no constraint.  Supply is counted in those
+    hours of burn: it starts as Σ T over every readable account at its
+    effective utilisation (a rolled-over or unopened window counts in full)
+    and grows at each known reset, in time order, by what that window's
+    refresh adds to the account's T — the whole fresh account once its last
+    binding window has reset, nothing while another window still binds it.
+    If the demand has not drained the supply by the time a reset arrives
+    the count goes on; the first reset the demand beats is where the fleet
+    runs dry.  Beyond the last known reset nothing more is known, so a
+    runway that outlasts it is reported as "beyond" that horizon rather
+    than as a number.  It is "sustained" only when it does AND the
+    steady-state load is at or under 100% on every window — the larger of
+    the two loads is the joint figure, since a fresh account yields
+    min_k(threshold_k / r_k) hours a week.
+
+    `binds` is the window whose limit costs the runway most: the one whose
+    removal would lengthen it furthest.  `now`/`refreshed` are given in
+    percent of that window (r_k times the hours); `windows` has both.
+
+    `starved` lists the lanes the fleet has already run dry for
+    (`lane_starved`, with their host): rotation found no account in their
+    pool with headroom.  Then there is no runway left to report, whatever
+    headroom other lanes' accounts still hold — `dry` names them, and the
+    runway is never `sustained` or `beyond`.
 
     Session windows are deliberately left out.  They bind the rate of a
     single account, not the fleet's total: readable accounts times one
     session every five hours is far more than any plausible burn draws, so
     only the weekly windows can run the fleet dry."""
     t = now() if t is None else t
-    accts = [(n, u) for n, u in usages.items()
-             if n != LIVE_PSEUDO and has_reading(u)]
+    accts = [u for n, u in usages.items() if n != LIVE_PSEUDO and has_reading(u)]
     if not accts:
         return None
-    out = {"windows": {}}
+    thr = {"weekly": cfg.weekly_threshold, "scoped": cfg.scoped_threshold}
+    rates, loads = {}, {}
     for w in fc["windows"]:
         if w.get("rate") is None:
             continue
-        key = w["key"]
-        thr = cfg.weekly_threshold if key == "weekly" else cfg.scoped_threshold
-        demand = (w["work"] + w["handover"]) / WEEK_H          # %/h on this window
-        supply, resets = 0.0, []
-        for _, u in accts:
-            pct, reset = (u.weekly_pct, u.weekly_reset) if key == "weekly" else (u.scoped_pct, u.scoped_reset)
-            used = effective_pct(pct, reset, t)
-            supply += max(0.0, thr - used)
-            if reset and reset > t:
-                resets.append(((reset - t) / 3600.0, used))
+        rates[w["key"]] = (w["work"] + w["handover"]) / WEEK_H        # %/h on this window
+        loads[w["key"]] = w["load"]
+    if not rates:
+        return None
+
+    def window(u, key):
+        return (u.weekly_pct, u.weekly_reset) if key == "weekly" else (u.scoped_pct, u.scoped_reset)
+
+    def run(keys) -> dict:
+        """The runway in hours with only `keys` constraining."""
+        keys = [k for k in keys if rates[k] > 0]
+        if not keys:
+            return {"now_h": float("inf"), "hours": float("inf"), "exhausted": False, "horizon_h": 0.0}
+        heads, supply, events = [], 0.0, []
+        for i, u in enumerate(accts):
+            head = {}
+            for k in keys:
+                pct, reset = window(u, k)
+                head[k] = max(0.0, thr[k] - effective_pct(pct, reset, t))
+                if reset and reset > t:
+                    events.append(((reset - t) / 3600.0, i, k))
+            heads.append(head)
+            supply += min(head[k] / rates[k] for k in keys)
         now_h = supply
-        resets.sort()
-        res = {"now": now_h, "refreshed": 0.0, "hours": float("inf"), "beyond": False,
-               "horizon_h": resets[-1][0] if resets else 0.0, "sustained": False, "demand": demand}
-        if demand <= 0:
-            res["sustained"] = True
-            out["windows"][key] = res
-            continue
+        events.sort()
         exhausted = False
-        for r_h, used in resets:
-            if demand * r_h >= supply:
+        for r_h, i, k in events:
+            if r_h >= supply:              # the burn has drained the stock before this reset
                 exhausted = True
                 break
-            supply += used
-        res["hours"] = supply / demand
-        res["refreshed"] = supply - now_h
-        if not exhausted and resets and res["hours"] > res["horizon_h"]:
-            res["beyond"] = True
-            res["sustained"] = w["load"] <= 1.0
-        out["windows"][key] = res
-    if not out["windows"]:
-        return None
-    binds = min(out["windows"], key=lambda k: out["windows"][k]["hours"])
-    out.update(out["windows"][binds])
-    out["binds"] = binds
+            before = min(heads[i][j] / rates[j] for j in keys)
+            heads[i][k] = thr[k]
+            supply += min(heads[i][j] / rates[j] for j in keys) - before
+        return {"now_h": now_h, "hours": supply, "exhausted": exhausted,
+                "horizon_h": events[-1][0] if events else 0.0}
+
+    keys = sorted(rates, key=lambda k: k != ("weekly" if cfg.mode == "weekly" else "scoped"))
+    res = run(keys)
+    binds = keys[0]
+    if len(keys) > 1:
+        gain = {k: run([j for j in keys if j != k])["hours"] for k in keys}
+        binds = max(keys, key=lambda k: gain[k])    # the governing window wins a tie
+    hours = res["hours"]
+    out = {"hours": hours, "now_h": res["now_h"], "refreshed_h": hours - res["now_h"],
+           "horizon_h": res["horizon_h"], "beyond": False, "sustained": False,
+           "binds": binds, "load": max(loads.values()), "dry": list(starved or []),
+           "windows": {k: {"now": rates[k] * res["now_h"],
+                           "refreshed": rates[k] * (hours - res["now_h"]),
+                           "demand": rates[k], "load": loads[k]} for k in rates}}
+    out["now"] = out["windows"][binds]["now"] if hours != float("inf") else float("inf")
+    out["refreshed"] = out["windows"][binds]["refreshed"] if hours != float("inf") else 0.0
+    if out["dry"]:
+        out["hours"] = 0.0
+    elif hours == float("inf"):
+        out["sustained"] = True                     # no window has a burn to drain it
+    elif not res["exhausted"] and res["horizon_h"] and hours > res["horizon_h"]:
+        out["beyond"] = True
+        out["sustained"] = out["load"] <= 1.0
     return out
 
 
@@ -3665,26 +3782,42 @@ def render_burn(a: Ansi, state: dict, name: str, u: Usage | None, scoped_label: 
 
 
 def render_fleet(a: Ansi, state: dict, name: str, u: Usage | None, cfg: Cfg,
-                 n_accounts: int, scoped_label: str, usages: dict | None = None) -> list[str]:
+                 n_accounts: int, scoped_label: str, usages: dict | None = None,
+                 starved: "list | None" = None) -> list[str]:
     """The fleet forecast block: per weekly window, the load the current burn
     would put on the whole fleet around the clock, and the handover share
     of that demand — the figure that says whether there are too many lanes
     for the accounts.  With the fleet's usages to hand it ends with the
-    runway: how long this burn can carry on before every account is spent."""
+    runway: how long this burn can carry on before every account is spent.
+    `starved`: the lanes the fleet has already run dry for (see
+    `fleet_runway`); a dry lane's burn is taken from before it was held."""
     if not u or u.error:
         return []
-    return render_fleet_fc(a, fleet_forecast(state, name, u, cfg, n_accounts), cfg,
-                           n_accounts, scoped_label, usages)
+    note = None
+    fits = None
+    if any(s.get("account") == name for s in starved or ()):
+        fits, note = lane_demand(state, name)
+    return render_fleet_fc(a, fleet_forecast(state, name, u, cfg, n_accounts, fits=fits,
+                                             demand_note=note), cfg,
+                           n_accounts, scoped_label, usages, starved=starved)
 
 
 def render_fleet_fc(a: Ansi, fc: dict | None, cfg: Cfg, n_accounts: int, scoped_label: str,
-                    usages: dict | None = None, lanes: int = 1) -> list[str]:
+                    usages: dict | None = None, lanes: int = 1,
+                    starved: "list | None" = None, notes: "list | None" = None) -> list[str]:
     """render_fleet from a forecast already made — one lane's, or several
-    lanes' combined (`combine_forecasts`)."""
+    lanes' combined (`combine_forecasts`).  `starved` as `fleet_runway`
+    takes it; `notes` say where a lane's demand figure came from when it is
+    not its live fit (beyond those the forecast carries)."""
     head = a.bold(f"fleet · {n_accounts} accounts · if this burn ran around the clock" if lanes <= 1
                   else f"fleet · {n_accounts} accounts · {lanes} lanes · if these burns ran around the clock")
+    notes = list((fc or {}).get("demand_notes") or []) + list(notes or [])
     if fc is None:
-        return [head, a.dim("  — no burn estimate yet (a fit needs ~2 min of samples after the grace)")]
+        lines = [head, a.dim("  — no burn estimate yet (a fit needs ~2 min of samples after the grace)")]
+        lines += [a.yellow(f"  demand: {n}") for n in notes]
+        if starved:
+            lines.append(a.red("  runway: " + dry_text(starved)))
+        return lines
     dim = a.dim if fc["provisional"] else (lambda s: s)
     lines = [head]
     for w in fc["windows"]:
@@ -3699,6 +3832,7 @@ def render_fleet_fc(a: Ansi, fc: dict | None, cfg: Cfg, n_accounts: int, scoped_
             verdict = a.green(f"slack {100 * (1 - w['load']):3.0f}%")
         lines.append(dim(f"  {label:<14}load {100 * w['load']:4.0f}%  ·  work {w['work']:5.0f}%/wk"
                          f" + handover {hand}  ·  capacity {w['capacity']:5.0f}%/wk  ·  ") + verdict)
+    lines += [a.yellow(f"  demand: {n}") for n in notes]
     if fc["cycle_h"]:
         kind = {"session": "session-limited", "scoped": f"{scoped_label.lower()}-limited",
                 "weekly": "weekly-limited"}[fc["cycle_kind"]]
@@ -3709,21 +3843,36 @@ def render_fleet_fc(a: Ansi, fc: dict | None, cfg: Cfg, n_accounts: int, scoped_
     else:
         lines.append(a.dim("  burn is idle on every window — no swaps at this rate"))
     if usages is not None:
-        rw = fleet_runway(fc, usages, cfg)
+        rw = fleet_runway(fc, usages, cfg, starved=starved)
         if rw:
             lines.append(render_runway(a, rw, fc, scoped_label))
+        elif starved:
+            lines.append(a.red("  runway: " + dry_text(starved)))
     return lines
+
+
+def dry_text(starved: list) -> str:
+    """The lanes the fleet has already run dry for, said plainly."""
+    parts = []
+    for s in starved:
+        acct = s.get("account")
+        why = (f"{acct} spent and no account in its pool has headroom" if acct
+               else "no account in its pool has headroom to give it a login")
+        parts.append(f"{s.get('host')} since {fmt_clock(s['since'])[:5]} ({why})")
+    return "none — the fleet is already dry for " + "; ".join(parts)
 
 
 def render_runway(a: Ansi, rw: dict, fc: dict, scoped_label: str) -> str:
     """One line: the fleet runway, which window binds, and what it is made of."""
     wname = f"{scoped_label.lower()}" if rw["binds"] == "scoped" else "weekly·all"
-    stock = f"{rw['now']:.0f}% now"
+    stock = f"{rw['now']:.0f}% {wname} usable now"
     if rw["refreshed"] > 0:
         stock += f" + {rw['refreshed']:.0f}% refreshed before then"
     tail = "" if fc["preload_measured"] else "  ·  work only, swap cost not measured yet"
+    if rw["dry"]:
+        return a.red(f"  runway: {dry_text(rw['dry'])}  ·  {wname} binds  ·  {stock}{tail}")
     if rw["sustained"]:
-        text = f"  runway: sustained at this burn  ·  {wname} load ≤ 100%  ·  {stock}{tail}"
+        text = f"  runway: sustained at this burn  ·  load ≤ 100% on every window  ·  {wname} binds  ·  {stock}{tail}"
         return a.dim(text) if fc["provisional"] else a.green(text)
     if rw["beyond"]:
         text = (f"  runway > {fmt_dur(rw['horizon_h'] * 3600)} at this burn — beyond the resets we know"
@@ -4031,8 +4180,17 @@ def cmd_status(cfg: Cfg, a: Ansi) -> int:
         for line in render_burn(a, state, active, usages[active], label):
             print(line)
         print()
+        starved = []
+        lanes = [(socket.gethostname(), Lane(state, state, socket.gethostname()))]
+        lanes += [(h, Lane(state, d, h)) for h, d in sorted((state.get("lanes") or {}).items())
+                  if not d.get("offline_since")]
+        for host, ls in lanes:
+            rec = lane_starved(ls, usages, cfg)
+            if rec:
+                starved.append(dict(rec, host=host))
         for line in render_fleet(a, state, active, usages[active], cfg,
-                                 readable_accounts(accounts, usages), label, usages=usages):
+                                 readable_accounts(accounts, usages), label, usages=usages,
+                                 starved=starved):
             print(line)
     pool = {n: u for n, u in usages.items() if n not in held}
     target = pick_target(pool, cfg, exclude=active, preload=preload_estimate(state),
@@ -4989,6 +5147,8 @@ class Master:
             reason = "peak-hour hold ended · " + reason
         if not reason:
             self.clear_hold_notice(lr)
+            if ls.get("starved"):
+                ls["starved"] = None      # its account serves again: no longer dry
             if cfg.preempt:
                 self.maybe_preempt(lr, active)
             return
@@ -5019,6 +5179,8 @@ class Master:
         if not self.still(lr, active, auto):
             return                        # the lane moved, lost its link or was paused meanwhile
         if not target:
+            if first or auto:
+                self.mark_starved(lr, active)
             if first:
                 lr.notice = "no account has headroom for this host"
             elif not auto:
@@ -5041,7 +5203,32 @@ class Master:
         if target in self.taken(lr):
             return                        # another lane took it meanwhile: the next tick picks again
         self.clear_hold_notice(lr)
+        lr.ls["starved"] = None           # somewhere to go again
         self.swap(lr, target, "first account for this host" if first else reason, pool.get(target))
+
+    def mark_starved(self, lr: LaneRt, active: str | None) -> None:
+        """Rotation found no account in this lane's pool with headroom: the
+        fleet has run dry for it.  Kept in the lane's state (so a restart
+        still knows since when), from the first time it was found; the
+        record only counts while it holds (`lane_starved`), and is dropped
+        once the lane's account serves again.  The fleet forecast reads it:
+        a lane held like this burns nothing, which must not read as slack."""
+        ls = lr.ls
+        rec = ls.get("starved")
+        if isinstance(rec, dict) and rec.get("account") == active:
+            return
+        ls["starved"] = {"since": now(), "account": active}
+        save_state(self.cfg, ls)
+
+    def starved_lanes(self, view: dict) -> list:
+        """[{host, since, account}] for every linked lane the fleet has run
+        dry for, as `fleet_runway` takes them."""
+        out = []
+        for lr in self.lanes():
+            rec = lr.online() and lane_starved(lr.ls, view, self.cfg)
+            if rec:
+                out.append(dict(rec, host=lr.host))
+        return out
 
     def maybe_preempt(self, lr: LaneRt, active: str) -> None:
         """Pre-emptive move while the active account still has headroom; the
@@ -6101,12 +6288,28 @@ class Master:
             if soon:
                 lines.append(a.red(f"  ⚠ rotating early: {soon}"))
         n = readable_accounts(self.accounts, self.usages)
-        burning = [(lr.ls, lr.ls.get("active")) for lr in self.lanes()]
-        burning = [(s, nm) for s, nm in burning if nm and view.get(nm) and not view[nm].error]
-        if burning:
-            fc = combine_forecasts([fleet_forecast(s, nm, view[nm], cfg, n) for s, nm in burning])
+        starved = self.starved_lanes(view)
+        dry = {s["host"] for s in starved}
+        burning = [lr for lr in self.lanes() if lr.ls.get("active")]
+        burning = [lr for lr in burning
+                   if view.get(lr.ls["active"]) and not view[lr.ls["active"]].error]
+        if burning or starved:
+            fcs, notes = [], []
+            for lr in burning:
+                nm, fits, note = lr.ls["active"], None, None
+                if lr.host in dry:
+                    # held, so burning ~nothing: forecast it at what it burned before
+                    fits, note = lane_demand(lr.ls, nm)
+                f = fleet_forecast(lr.ls, nm, view[nm], cfg, n, fits=fits,
+                                   demand_note=note and f"{lr.host}: {note}")
+                if f is None and lr.host in dry:
+                    notes.append(f"{lr.host}: no burn measured before it was held — "
+                                 "its demand is missing from these figures")
+                fcs.append(f)
+            fc = combine_forecasts(fcs)
             lines += [""] + render_fleet_fc(a, fc, cfg, n, label, usages=usages,
-                                            lanes=len(burning))
+                                            lanes=max(1, len(burning)), starved=starved,
+                                            notes=notes)
         hold = self.hold_window(viewer)
         if hold and active:
             until = blocked_until(view.get(active), cfg)
